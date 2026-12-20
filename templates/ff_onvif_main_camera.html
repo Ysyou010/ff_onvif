@@ -1,0 +1,200 @@
+{% extends "base.html" %}
+{% block content %}
+<style>
+  .onvif-section { border: 1px solid rgba(128,128,128,.3); border-radius: 6px; padding: 14px; margin-bottom: 18px; }
+  .onvif-section h5 { margin-bottom: 12px; }
+  #cam_table td, #disc_table td { vertical-align: middle; }
+  .mono { font-family: monospace; font-size: 12px; word-break: break-all; }
+</style>
+
+<div>
+  <!-- 1. 검색 -->
+  <div class="onvif-section">
+    <div class="d-flex justify-content-between align-items-center">
+      <h5 class="mb-0">LAN 카메라 검색 (WS-Discovery)</h5>
+      <button class="btn btn-sm btn-outline-primary" id="btn_discover"><i class="fa fa-search"></i> 검색</button>
+    </div>
+    <div id="disc_div" class="mt-2 small text-muted">검색 버튼을 누르면 같은 네트워크의 ONVIF 카메라를 찾습니다. (약 3초)</div>
+  </div>
+
+  <!-- 2. 등록/수정 -->
+  <div class="onvif-section">
+    <h5 id="form_title">카메라 추가</h5>
+    <input type="hidden" id="f_id">
+    <div class="form-row">
+      <div class="col-md-3 mb-2"><label class="small mb-0">이름</label><input class="form-control form-control-sm" id="f_name" placeholder="거실"></div>
+      <div class="col-md-3 mb-2"><label class="small mb-0">IP / 호스트</label><input class="form-control form-control-sm" id="f_host" placeholder="192.168.0.50"></div>
+      <div class="col-md-1 mb-2"><label class="small mb-0">ONVIF 포트</label><input class="form-control form-control-sm" id="f_port" value="80"></div>
+      <div class="col-md-2 mb-2"><label class="small mb-0">아이디</label><input class="form-control form-control-sm" id="f_username" autocomplete="off"></div>
+      <div class="col-md-3 mb-2"><label class="small mb-0">비밀번호</label><input class="form-control form-control-sm" id="f_password" type="password" autocomplete="new-password" placeholder=""></div>
+    </div>
+    <div class="mb-2">
+      <button class="btn btn-sm btn-info" id="btn_probe"><i class="fa fa-plug"></i> ONVIF 조회</button>
+      <span id="probe_info" class="small ml-2"></span>
+    </div>
+
+    <div id="profile_div" style="display:none" class="mb-2">
+      <table class="table table-sm small mb-2" id="profile_table"></table>
+    </div>
+
+    <div class="form-row">
+      <div class="col-md-6 mb-2"><label class="small mb-0">메인 스트림 RTSP <span class="text-muted">(크게 보기)</span></label><input class="form-control form-control-sm mono" id="f_rtsp_main"></div>
+      <div class="col-md-6 mb-2"><label class="small mb-0">서브 스트림 RTSP <span class="text-muted">(그리드 라이브, 선택)</span></label><input class="form-control form-control-sm mono" id="f_rtsp_sub"></div>
+      <div class="col-md-12 mb-2"><label class="small mb-0">스냅샷 주소 <span class="text-muted">(비우면 ffmpeg로 서브스트림에서 추출)</span></label><input class="form-control form-control-sm mono" id="f_snapshot_uri"></div>
+    </div>
+    <small class="text-muted d-block mb-2">RTSP 주소에는 계정을 넣지 않아도 됩니다. 위 아이디/비밀번호가 자동으로 들어갑니다. ONVIF가 안 되는 카메라는 RTSP 주소를 직접 입력해도 됩니다.</small>
+    <button class="btn btn-sm btn-success" id="btn_save"><i class="fa fa-save"></i> 저장</button>
+    <button class="btn btn-sm btn-outline-secondary" id="btn_reset">새로 입력</button>
+  </div>
+
+  <!-- 3. 목록 -->
+  <div class="onvif-section">
+    <h5>등록된 카메라</h5>
+    <div id="cam_div"></div>
+  </div>
+</div>
+
+<script type="text/javascript">
+var cameras = {{ arg['cameras_json'] | safe }};
+var probe_meta = {};
+
+function esc(s) { return $('<div>').text(s == null ? '' : String(s)).html(); }
+
+// ---------------- 검색 ----------------
+$('#btn_discover').on('click', function(e) {
+  e.preventDefault();
+  $('#disc_div').html('<i class="fa fa-spinner fa-spin"></i> 검색 중...');
+  globalSendCommand('discover', null, null, null, function(ret) {
+    if (!ret.list || ret.list.length == 0) { $('#disc_div').text('발견된 카메라가 없습니다. 직접 IP를 입력해 주세요.'); return; }
+    var h = '<table class="table table-sm small mb-0" id="disc_table"><tr><th>IP</th><th>포트</th><th>이름</th><th>모델</th><th></th></tr>';
+    ret.list.forEach(function(d, i) {
+      h += '<tr><td>' + esc(d.host) + '</td><td>' + esc(d.port) + '</td><td>' + esc(d.name) + '</td><td>' + esc(d.hardware) + '</td><td class="text-right">' +
+        (d.registered ? '<span class="badge badge-secondary">등록됨</span> ' : '') +
+        '<button class="btn btn-sm btn-outline-success disc-use" data-i="' + i + '">선택</button></td></tr>';
+    });
+    $('#disc_div').html(h + '</table>');
+    $('#disc_div').data('list', ret.list);
+  });
+});
+
+$('body').on('click', '.disc-use', function(e) {
+  e.preventDefault();
+  var d = $('#disc_div').data('list')[$(this).data('i')];
+  resetForm();
+  $('#f_host').val(d.host); $('#f_port').val(d.port);
+  $('#f_name').val(d.name || d.hardware || d.host);
+  $('#f_username').focus();
+  $('html, body').animate({ scrollTop: $('#form_title').offset().top - 70 }, 200);
+});
+
+// ---------------- 조회 ----------------
+function formData() {
+  return { id: $('#f_id').val(), name: $('#f_name').val(), host: $('#f_host').val(), port: $('#f_port').val() || '80',
+           username: $('#f_username').val(), password: $('#f_password').val(),
+           rtsp_main: $('#f_rtsp_main').val(), rtsp_sub: $('#f_rtsp_sub').val(), snapshot_uri: $('#f_snapshot_uri').val() };
+}
+
+function profileDesc(p) {
+  return [p.video, (p.width && p.height) ? p.width + 'x' + p.height : '', p.fps ? p.fps + 'fps' : '', p.audio].filter(Boolean).join(' / ');
+}
+
+$('#btn_probe').on('click', function(e) {
+  e.preventDefault();
+  var d = formData();
+  if (!d.host) { notify('IP를 입력하세요.', 'warning'); return; }
+  $('#probe_info').html('<i class="fa fa-spinner fa-spin"></i> 조회 중...');
+  globalSendCommand('probe', JSON.stringify(d), null, null, function(ret) {
+    if (ret.ret != 'success') { $('#probe_info').html('<span class="text-danger">' + esc(ret.msg) + '</span>'); return; }
+    var info = ret.data.info, profiles = ret.data.profiles;
+    probe_meta = { manufacturer: info.Manufacturer, model: info.Model };
+    $('#probe_info').html('<span class="text-success">' + esc(info.Manufacturer + ' ' + info.Model) + ' (펌웨어 ' + esc(info.FirmwareVersion) + ')</span>');
+    var h = '<tr><th>메인</th><th>서브</th><th>프로필</th><th>코덱 / 해상도</th><th>RTSP</th></tr>';
+    profiles.forEach(function(p, i) {
+      var warn = (p.video && p.video.toUpperCase() != 'H264') ? ' <span class="badge badge-warning">H.264 아님</span>' : '';
+      h += '<tr><td><input type="radio" name="p_main" value="' + i + '"></td><td><input type="radio" name="p_sub" value="' + i + '"></td>' +
+           '<td>' + esc(p.name || p.token) + '</td><td>' + esc(profileDesc(p)) + warn + '</td><td class="mono">' + esc(p.rtsp || p.error || '') + '</td></tr>';
+    });
+    $('#profile_table').html(h);
+    $('#profile_table').data('profiles', profiles);
+    $('#profile_div').show();
+    // 기본값: 해상도 가장 큰 것 = 메인, 가장 작은 것 = 서브
+    var idx = profiles.map(function(p, i) { return [parseInt(p.width || 0) * parseInt(p.height || 0), i]; }).sort(function(a, b) { return b[0] - a[0]; });
+    if (idx.length) {
+      $('input[name=p_main][value=' + idx[0][1] + ']').prop('checked', true).trigger('change');
+      $('input[name=p_sub][value=' + idx[idx.length - 1][1] + ']').prop('checked', true).trigger('change');
+    }
+  });
+});
+
+$('body').on('change', 'input[name=p_main], input[name=p_sub]', function() {
+  var p = $('#profile_table').data('profiles')[$(this).val()];
+  if ($(this).attr('name') == 'p_main') {
+    $('#f_rtsp_main').val(p.rtsp); probe_meta.main_token = p.token; probe_meta.main_desc = profileDesc(p);
+    if (p.snapshot) $('#f_snapshot_uri').val(p.snapshot);
+  } else {
+    $('#f_rtsp_sub').val(p.rtsp); probe_meta.sub_token = p.token; probe_meta.sub_desc = profileDesc(p);
+    if (p.snapshot) $('#f_snapshot_uri').val(p.snapshot);   // 스냅샷은 서브 프로필 것 우선(가벼움)
+  }
+});
+
+// ---------------- 저장/목록 ----------------
+$('#btn_save').on('click', function(e) {
+  e.preventDefault();
+  var d = $.extend(formData(), probe_meta);
+  if (!d.host && !d.rtsp_main) { notify('IP 또는 RTSP 주소를 입력하세요.', 'warning'); return; }
+  globalSendCommand('save_camera', JSON.stringify(d), null, null, function(ret) {
+    if (ret.ret == 'success') { cameras = ret.list; renderList(); resetForm(); }
+  });
+});
+
+$('#btn_reset').on('click', function(e) { e.preventDefault(); resetForm(); });
+
+function resetForm() {
+  $('#f_id,#f_name,#f_host,#f_username,#f_password,#f_rtsp_main,#f_rtsp_sub,#f_snapshot_uri').val('');
+  $('#f_port').val('80');
+  $('#f_password').attr('placeholder', '');
+  $('#form_title').text('카메라 추가');
+  $('#probe_info').html(''); $('#profile_div').hide(); probe_meta = {};
+}
+
+function renderList() {
+  if (!cameras.length) { $('#cam_div').html('<span class="small text-muted">등록된 카메라가 없습니다.</span>'); return; }
+  var h = '<table class="table table-sm small" id="cam_table"><tr><th>이름</th><th>주소</th><th>모델</th><th>메인 / 서브</th><th></th></tr>';
+  cameras.forEach(function(c, i) {
+    h += '<tr><td><b>' + esc(c.name) + '</b></td><td>' + esc(c.host) + ':' + esc(c.port) + '</td><td>' + esc((c.manufacturer || '') + ' ' + (c.model || '')) + '</td>' +
+      '<td>' + esc(c.main_desc || '-') + '<br>' + esc(c.sub_desc || (c.rtsp_sub ? '' : '서브 없음')) + '</td><td class="text-right" style="white-space:nowrap">' +
+      '<button class="btn btn-sm btn-outline-secondary cam-move" data-id="' + c.id + '" data-dir="up"' + (i == 0 ? ' disabled' : '') + '><i class="fa fa-arrow-up"></i></button> ' +
+      '<button class="btn btn-sm btn-outline-secondary cam-move" data-id="' + c.id + '" data-dir="down"' + (i == cameras.length - 1 ? ' disabled' : '') + '><i class="fa fa-arrow-down"></i></button> ' +
+      '<button class="btn btn-sm btn-outline-primary cam-edit" data-id="' + c.id + '">수정</button> ' +
+      '<button class="btn btn-sm btn-outline-danger cam-del" data-id="' + c.id + '">삭제</button></td></tr>';
+  });
+  $('#cam_div').html(h + '</table>');
+}
+
+$('body').on('click', '.cam-edit', function(e) {
+  e.preventDefault();
+  var c = cameras.find(function(x) { return x.id == $(this).data('id'); }.bind(this));
+  if (!c) return;
+  resetForm();
+  $('#f_id').val(c.id); $('#f_name').val(c.name); $('#f_host').val(c.host); $('#f_port').val(c.port || 80);
+  $('#f_username').val(c.username); $('#f_rtsp_main').val(c.rtsp_main); $('#f_rtsp_sub').val(c.rtsp_sub); $('#f_snapshot_uri').val(c.snapshot_uri);
+  $('#f_password').attr('placeholder', c.has_password ? '(변경 시에만 입력)' : '');
+  probe_meta = { manufacturer: c.manufacturer, model: c.model, main_token: c.main_token, sub_token: c.sub_token, main_desc: c.main_desc, sub_desc: c.sub_desc };
+  $('#form_title').text('카메라 수정: ' + c.name);
+  $('html, body').animate({ scrollTop: $('#form_title').offset().top - 70 }, 200);
+});
+
+$('body').on('click', '.cam-del', function(e) {
+  e.preventDefault();
+  if (!confirm('삭제하시겠습니까?')) return;
+  globalSendCommand('delete_camera', $(this).data('id'), null, null, function(ret) { cameras = ret.list; renderList(); });
+});
+
+$('body').on('click', '.cam-move', function(e) {
+  e.preventDefault();
+  globalSendCommand('move_camera', $(this).data('id'), $(this).data('dir'), null, function(ret) { cameras = ret.list; renderList(); });
+});
+
+$(function() { renderList(); });
+</script>
+{% endblock %}

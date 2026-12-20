@@ -1,0 +1,207 @@
+{% extends "base.html" %}
+{% block content %}
+<style>
+  .onvif-section { border: 1px solid rgba(128,128,128,.3); border-radius: 6px; padding: 14px; margin-bottom: 18px; }
+  .cap-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 8px; }
+  .cap-item { position: relative; background: #000; border-radius: 4px; overflow: hidden; cursor: pointer; aspect-ratio: 16 / 9; }
+  .cap-item img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .cap-item .cap-time { position: absolute; left: 0; bottom: 0; right: 0; padding: 2px 6px; font-size: 12px; color: #fff; background: rgba(0,0,0,.55); }
+  #cap_cams label { margin-right: 14px; font-weight: normal; }
+  #viewer_img { max-width: 100%; max-height: 75vh; display: block; margin: 0 auto; }
+</style>
+
+<div>
+  <!-- 예약 설정 -->
+  <div class="onvif-section">
+    <div class="d-flex justify-content-between align-items-center mb-2">
+      <h5 class="mb-0">예약 캡처</h5>
+      <div>
+        <button class="btn btn-sm btn-outline-primary" id="globalSettingSaveBtn"><i class="fa fa-save"></i> 설정 저장</button>
+        <button class="btn btn-sm btn-outline-success" id="btn_capture_all"><i class="fa fa-camera"></i> 지금 캡처 (선택 카메라)</button>
+      </div>
+    </div>
+    <form id="setting" name="setting">
+      {{ macros.setting_checkbox('capture_enabled', '예약 캡처 사용', value=arg['capture_enabled']) }}
+      {{ macros.setting_input_text('capture_times', '캡처 시각', value=arg['capture_times'], placeholder='08:00, 12:30, 18:00', desc=['HH:MM 형식, 쉼표로 구분. 매일 이 시각에 캡처합니다.']) }}
+      {{ macros.setting_input_text('capture_interval', '반복 간격(분)', value=arg['capture_interval'], col='3', desc=['0이면 사용 안 함. 예: 60 → 매시 정각, 30 → 매시 00분/30분 (자정 기준으로 맞춤)', '캡처 시각과 같이 쓸 수 있습니다.']) }}
+      <input type="hidden" id="capture_cameras" name="capture_cameras" value="{{ arg['capture_cameras'] }}">
+      {{ macros.setting_select('capture_source', '캡처 화질', [['main', '메인 스트림 (고화질)'], ['sub', '서브 스트림 (저화질, 빠름)']], col='4', value=arg['capture_source']) }}
+      {{ macros.setting_input_text('capture_path', '저장 경로', value=arg['capture_path'], desc=['컨테이너 내부 경로. 하위에 카메라이름_id/날짜/시분초.jpg 로 저장됩니다.']) }}
+      {{ macros.setting_input_text('capture_keep_days', '보관 기간(일)', value=arg['capture_keep_days'], col='3', desc=['지난 날짜 폴더는 자동 삭제. 0이면 삭제 안 함.']) }}
+    </form>
+    <!-- 체크박스는 form 밖에 둔다 (프레임워크 getFormdata가 form 안 체크박스 값을 True/False로 바꿈) -->
+    <div class="row" style="padding-top:10px; padding-bottom:10px">
+      <div class="col-sm-3 text-sm-right"><strong>캡처할 카메라</strong></div>
+      <div class="col-sm-9"><div id="cap_cams"></div></div>
+    </div>
+    <div class="small text-muted mt-1">다음 예약: <span id="next_runs">-</span></div>
+  </div>
+
+  <!-- 갤러리 -->
+  <div class="onvif-section">
+    <div class="d-flex flex-wrap align-items-center mb-2">
+      <h5 class="mb-0 mr-3">캡처 보기</h5>
+      <select class="form-control form-control-sm mr-2 mb-1" id="g_cam" style="width:auto"></select>
+      <select class="form-control form-control-sm mr-2 mb-1" id="g_date" style="width:auto"></select>
+      <button class="btn btn-sm btn-outline-secondary mr-2 mb-1" id="btn_refresh"><i class="fa fa-sync-alt"></i></button>
+      <button class="btn btn-sm btn-outline-success mr-2 mb-1" id="btn_capture_one"><i class="fa fa-camera"></i> 이 카메라 지금 캡처</button>
+      <button class="btn btn-sm btn-outline-danger mb-1" id="btn_del_date"><i class="fa fa-trash"></i> 이 날짜 전체 삭제</button>
+    </div>
+    <div id="g_info" class="small text-muted mb-2"></div>
+    <div id="g_grid" class="cap-grid"></div>
+  </div>
+</div>
+
+<!-- 크게 보기 -->
+<div class="modal fade" id="viewer" tabindex="-1" role="dialog">
+  <div class="modal-dialog modal-xl" role="document">
+    <div class="modal-content">
+      <div class="modal-header py-2">
+        <h6 class="modal-title" id="viewer_title"></h6>
+        <button type="button" class="close" data-dismiss="modal">&times;</button>
+      </div>
+      <div class="modal-body p-2 text-center"><img id="viewer_img"></div>
+      <div class="modal-footer py-2">
+        <button class="btn btn-sm btn-outline-secondary" id="v_prev"><i class="fa fa-chevron-left"></i> 이전</button>
+        <button class="btn btn-sm btn-outline-secondary" id="v_next">다음 <i class="fa fa-chevron-right"></i></button>
+        <a class="btn btn-sm btn-outline-primary" id="v_download"><i class="fa fa-download"></i> 다운로드</a>
+        <button class="btn btn-sm btn-outline-danger" id="v_delete"><i class="fa fa-trash"></i> 삭제</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script type="text/javascript">
+var cameras = {{ arg['cameras_json'] | safe }};
+var AJAX = '/' + PACKAGE_NAME + '/ajax/' + MODULE_NAME + '/';
+var files = [], viewIdx = -1;
+
+function esc(s) { return $('<div>').text(s == null ? '' : String(s)).html(); }
+function lsGet(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
+function lsSet(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
+
+// ---------------- 카메라 선택 체크박스 ----------------
+function renderCamChecks() {
+  var sel = ($('#capture_cameras').val() || '').split(',').filter(Boolean);
+  var all = sel.indexOf('all') >= 0;
+  var h = '<label><input type="checkbox" class="cc-all"' + (all ? ' checked' : '') + '> 전체 (새로 추가되는 카메라 포함)</label><br>';
+  cameras.forEach(function(c) {
+    h += '<label><input type="checkbox" class="cc" value="' + c.id + '"' + (all || sel.indexOf(c.id) >= 0 ? ' checked' : '') + (all ? ' disabled' : '') + '> ' + esc(c.name) + '</label>';
+  });
+  if (!cameras.length) h = '<span class="text-muted small">등록된 카메라가 없습니다.</span>';
+  $('#cap_cams').html(h);
+}
+$('body').on('change', '.cc-all, .cc', function() {
+  if ($('.cc-all').is(':checked')) { $('#capture_cameras').val('all'); }
+  else { $('#capture_cameras').val($('.cc:checked').map(function() { return this.value; }).get().join(',')); }
+  renderCamChecks();
+});
+
+function globalSettingSaveAfter() { loadNext(); }
+
+function loadNext() {
+  globalSendCommand('capture_next', null, null, null, function(ret) {
+    $('#next_runs').text(ret.list && ret.list.length ? ret.list.join(', ') : '없음 (사용 꺼짐 또는 시각/간격 미설정)');
+  });
+}
+
+$('#btn_capture_all').on('click', function(e) {
+  e.preventDefault();
+  var sel = $('#capture_cameras').val();
+  if (!sel) { notify('캡처할 카메라를 선택하세요.', 'warning'); return; }
+  var $b = $(this).prop('disabled', true).find('i').attr('class', 'fa fa-spinner fa-spin').end();
+  var ids = sel === 'all' ? ['all'] : sel.split(',');
+  var pending = ids.length;
+  ids.forEach(function(id) {
+    globalSendCommand('capture_now', id, null, null, function() {
+      if (--pending === 0) { $b.prop('disabled', false).find('i').attr('class', 'fa fa-camera'); loadDates(); }
+    });
+  });
+});
+
+// ---------------- 갤러리 ----------------
+function curCam() { return $('#g_cam').val(); }
+function imgUrl(f, dl) { return AJAX + 'capture_img?id=' + curCam() + '&date=' + $('#g_date').val() + '&name=' + f.name + (dl ? '&dl=1' : ''); }
+
+function loadDates(keepDate) {
+  var cam = curCam(); if (!cam) return;
+  var prev = keepDate || $('#g_date').val();
+  globalSendCommand('capture_dates', cam, null, null, function(ret) {
+    var h = '';
+    (ret.list || []).forEach(function(d) { h += '<option value="' + d.date + '">' + d.date + ' (' + d.count + ')</option>'; });
+    $('#g_date').html(h || '<option value="">캡처 없음</option>');
+    if (prev && $('#g_date option[value="' + prev + '"]').length) $('#g_date').val(prev);
+    loadFiles();
+  });
+}
+
+function loadFiles() {
+  var date = $('#g_date').val();
+  if (!date) { files = []; $('#g_grid').empty(); $('#g_info').text(''); return; }
+  globalSendCommand('capture_files', curCam(), date, null, function(ret) {
+    files = ret.list || [];
+    var total = files.reduce(function(a, f) { return a + f.size; }, 0);
+    $('#g_info').text(files.length + '장, ' + (total / 1048576).toFixed(1) + 'MB');
+    $('#g_grid').html(files.map(function(f, i) {
+      return '<div class="cap-item" data-i="' + i + '"><img loading="lazy" src="' + imgUrl(f) + '"><div class="cap-time">' + f.time + '</div></div>';
+    }).join(''));
+  });
+}
+
+function showViewer(i) {
+  if (i < 0 || i >= files.length) return;
+  viewIdx = i;
+  var f = files[i];
+  $('#viewer_img').attr('src', imgUrl(f));
+  $('#viewer_title').text($('#g_cam option:selected').text() + ' — ' + $('#g_date').val() + ' ' + f.time);
+  $('#v_download').attr('href', imgUrl(f, true));
+  $('#v_prev').prop('disabled', i <= 0);
+  $('#v_next').prop('disabled', i >= files.length - 1);
+  $('#viewer').modal('show');
+}
+
+$('body').on('click', '.cap-item', function() { showViewer($(this).data('i')); });
+$('#v_prev').on('click', function() { showViewer(viewIdx - 1); });
+$('#v_next').on('click', function() { showViewer(viewIdx + 1); });
+$(document).on('keydown', function(e) {
+  if (!$('#viewer').hasClass('show')) return;
+  if (e.key === 'ArrowLeft') showViewer(viewIdx - 1);
+  if (e.key === 'ArrowRight') showViewer(viewIdx + 1);
+});
+$('#v_delete').on('click', function() {
+  var f = files[viewIdx]; if (!f || !confirm('이 캡처를 삭제할까요?')) return;
+  globalSendCommand('capture_delete', curCam(), $('#g_date').val(), f.name, function(ret) {
+    if (ret.ret !== 'success') return;
+    files.splice(viewIdx, 1);
+    $('.cap-item[data-i=' + viewIdx + ']').remove();
+    if (files.length) { showViewer(Math.min(viewIdx, files.length - 1)); } else { $('#viewer').modal('hide'); }
+    loadDates();
+  });
+});
+
+$('#g_cam').on('change', function() { lsSet('ff_onvif_gcam', curCam()); loadDates(); });
+$('#g_date').on('change', loadFiles);
+$('#btn_refresh').on('click', function() { loadDates(); });
+$('#btn_capture_one').on('click', function() {
+  var $b = $(this).prop('disabled', true);
+  globalSendCommand('capture_now', curCam(), null, null, function() {
+    $b.prop('disabled', false);
+    var today = new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+    loadDates(today);
+  });
+});
+$('#btn_del_date').on('click', function() {
+  var date = $('#g_date').val(); if (!date || !confirm(date + ' 캡처를 모두 삭제할까요?')) return;
+  globalSendCommand('capture_delete_date', curCam(), date, null, function() { loadDates(); });
+});
+
+$(function() {
+  renderCamChecks();
+  loadNext();
+  $('#g_cam').html(cameras.map(function(c) { return '<option value="' + c.id + '">' + esc(c.name) + '</option>'; }).join(''));
+  var saved = lsGet('ff_onvif_gcam');
+  if (saved && cameras.some(function(c) { return c.id === saved; })) $('#g_cam').val(saved);
+  loadDates();
+});
+</script>
+{% endblock %}

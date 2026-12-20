@@ -1,0 +1,360 @@
+{% extends "base.html" %}
+
+{% block head %}
+{{ super() }}
+<script src="https://cdnjs.cloudflare.com/ajax/libs/hls.js/1.5.13/hls.min.js"></script>
+{% endblock %}
+
+{% block content %}
+<style>
+  .cam-grid { display: grid; gap: 8px; }
+  .cam-card { position: relative; background: #000; border-radius: 6px; overflow: hidden; aspect-ratio: 16 / 9; cursor: pointer; }
+  .cam-card img, .cam-card video { width: 100%; height: 100%; object-fit: contain; display: block; background: #000; }
+  .cam-card .cam-label { position: absolute; left: 0; right: 0; top: 0; padding: 4px 8px; font-size: 13px; color: #fff;
+    background: linear-gradient(rgba(0,0,0,.65), rgba(0,0,0,0)); pointer-events: none; display: flex; justify-content: space-between; }
+  .cam-card .cam-state { font-size: 11px; opacity: .85; }
+  .cam-card .cam-err { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: #bbb; font-size: 13px; text-align: center; padding: 10px; }
+  #player_box { position: relative; background: #000; border-radius: 6px; overflow: hidden; }
+  #player_box video { width: 100%; max-height: 80vh; display: block; background: #000; }
+  #player_msg { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: #ddd; pointer-events: none; }
+  #ptz_panel { display: flex; flex-wrap: wrap; align-items: center; gap: 16px; padding: 10px 0; }
+  .ptz-pad { display: grid; grid-template-columns: repeat(3, 44px); grid-auto-rows: 44px; gap: 4px; }
+  .ptz-pad .btn, .ptz-zoom .btn { padding: 0; width: 44px; height: 44px; }
+  .ptz-move { touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+  .ptz-diag { display: inline-block; transform: rotate(45deg); }
+</style>
+
+<div>
+  <div class="d-flex flex-wrap align-items-center mb-2">
+    <div class="btn-group btn-group-sm mr-2 mb-1" role="group">
+      <button class="btn btn-outline-primary mode-btn active" data-mode="snap">스냅샷</button>
+      <button class="btn btn-outline-primary mode-btn" data-mode="live">라이브 (서브스트림)</button>
+    </div>
+    <div class="btn-group btn-group-sm mr-2 mb-1" role="group" id="col_group">
+      <button class="btn btn-outline-secondary col-btn" data-col="1">1</button>
+      <button class="btn btn-outline-secondary col-btn" data-col="2">2</button>
+      <button class="btn btn-outline-secondary col-btn" data-col="3">3</button>
+      <button class="btn btn-outline-secondary col-btn" data-col="4">4</button>
+    </div>
+    <small class="text-muted mb-1">카메라를 누르면 메인 스트림으로 크게 봅니다.</small>
+  </div>
+
+  <!-- 크게 보기 -->
+  <div id="player_wrap" class="mb-3" style="display:none">
+    <div class="d-flex justify-content-between align-items-center mb-1">
+      <h5 class="mb-0" id="player_title"></h5>
+      <div class="btn-group btn-group-sm">
+        <button class="btn btn-outline-info kind-btn" data-kind="main">메인</button>
+        <button class="btn btn-outline-info kind-btn" data-kind="sub">서브</button>
+        <button class="btn btn-outline-secondary" id="btn_live_edge" title="실시간으로 이동"><i class="fa fa-forward"></i></button>
+        <button class="btn btn-outline-secondary" id="btn_fullscreen"><i class="fa fa-expand"></i></button>
+        <button class="btn btn-outline-danger" id="btn_close"><i class="fa fa-times"></i></button>
+      </div>
+    </div>
+    <div id="player_box">
+      <video id="player" controls muted playsinline autoplay></video>
+      <div id="player_msg"></div>
+    </div>
+    <div id="ptz_panel" style="display:none">
+      <div class="ptz-pad" id="ptz_pad">
+        <button class="btn btn-outline-secondary ptz-move" data-x="-1" data-y="1" title="왼쪽 위"><i class="fa fa-arrow-left ptz-diag"></i></button>
+        <button class="btn btn-outline-primary ptz-move" data-x="0" data-y="1" title="위"><i class="fa fa-arrow-up"></i></button>
+        <button class="btn btn-outline-secondary ptz-move" data-x="1" data-y="1" title="오른쪽 위"><i class="fa fa-arrow-up ptz-diag"></i></button>
+        <button class="btn btn-outline-primary ptz-move" data-x="-1" data-y="0" title="왼쪽"><i class="fa fa-arrow-left"></i></button>
+        <button class="btn btn-outline-danger" id="ptz_stop" title="정지"><i class="fa fa-stop"></i></button>
+        <button class="btn btn-outline-primary ptz-move" data-x="1" data-y="0" title="오른쪽"><i class="fa fa-arrow-right"></i></button>
+        <button class="btn btn-outline-secondary ptz-move" data-x="-1" data-y="-1" title="왼쪽 아래"><i class="fa fa-arrow-down ptz-diag"></i></button>
+        <button class="btn btn-outline-primary ptz-move" data-x="0" data-y="-1" title="아래"><i class="fa fa-arrow-down"></i></button>
+        <button class="btn btn-outline-secondary ptz-move" data-x="1" data-y="-1" title="오른쪽 아래"><i class="fa fa-arrow-right ptz-diag"></i></button>
+      </div>
+      <div class="ptz-zoom" id="ptz_zoom">
+        <button class="btn btn-outline-primary ptz-move" data-zoom="1" title="확대"><i class="fa fa-search-plus"></i></button>
+        <button class="btn btn-outline-primary ptz-move" data-zoom="-1" title="축소"><i class="fa fa-search-minus"></i></button>
+      </div>
+      <div style="min-width:240px">
+        <label class="small mb-0" for="ptz_speed">속도 <span id="ptz_speed_text"></span></label>
+        <input type="range" class="custom-range" id="ptz_speed" min="10" max="100" step="10">
+        <div id="ptz_preset_div">
+          <div class="input-group input-group-sm">
+            <select class="form-control" id="ptz_preset"></select>
+            <div class="input-group-append">
+              <button class="btn btn-outline-primary" id="ptz_goto">이동</button>
+              <button class="btn btn-outline-success" id="ptz_preset_add" title="현재 위치를 프리셋으로 저장"><i class="fa fa-plus"></i></button>
+              <button class="btn btn-outline-danger" id="ptz_preset_del" title="선택한 프리셋 삭제"><i class="fa fa-trash"></i></button>
+            </div>
+          </div>
+        </div>
+        <button class="btn btn-sm btn-outline-secondary mt-1" id="ptz_home"><i class="fa fa-home"></i> 홈 위치</button>
+        <small class="text-muted d-block mt-1">누르고 있는 동안 움직입니다. 영상은 몇 초 늦게 보입니다.</small>
+      </div>
+    </div>
+  </div>
+
+  <div id="grid" class="cam-grid"></div>
+  <div id="empty" class="text-muted small mt-3" style="display:none">등록된 카메라가 없습니다. <a href="/{{ request.path.split('/')[1] }}/main/camera">카메라 관리</a>에서 추가하세요.</div>
+</div>
+
+<script type="text/javascript">
+var cameras = {{ arg['cameras_json'] | safe }};
+var SNAP_INTERVAL = Math.max(1, parseFloat('{{ arg["snapshot_interval"] }}') || 3) * 1000;
+var AJAX = '/' + PACKAGE_NAME + '/ajax/' + MODULE_NAME + '/';
+var mode = 'snap';
+var cols = parseInt(lsGet('ff_onvif_cols') || '{{ arg["grid_columns"] }}') || 3;
+var snapTimers = {};
+var gridHls = {};
+var player = { hls: null, cam: null, kind: 'main' };
+
+function lsGet(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
+function lsSet(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
+function esc(s) { return $('<div>').text(s == null ? '' : String(s)).html(); }
+
+// --------------------------------------------------------------- hls 공통
+function attachHls(video, url, onError) {
+  if (window.Hls && Hls.isSupported()) {
+    var hls = new Hls({
+      liveSyncDurationCount: 2, liveMaxLatencyDurationCount: 5, maxLiveSyncPlaybackRate: 1.5,
+      backBufferLength: 10, manifestLoadingMaxRetry: 6, levelLoadingMaxRetry: 6, fragLoadingMaxRetry: 6
+    });
+    hls.loadSource(url);
+    hls.attachMedia(video);
+    hls.on(Hls.Events.MANIFEST_PARSED, function() { video.play().catch(function() {}); });
+    hls.on(Hls.Events.ERROR, function(ev, data) {
+      if (!data.fatal) return;
+      if (data.type === Hls.ErrorTypes.MEDIA_ERROR) { hls.recoverMediaError(); return; }
+      onError && onError(data);
+    });
+    return hls;
+  }
+  if (video.canPlayType('application/vnd.apple.mpegurl')) {   // 사파리/iOS
+    video.src = url;
+    video.play().catch(function() {});
+    return { destroy: function() { video.removeAttribute('src'); video.load(); } };
+  }
+  onError && onError({ details: 'HLS 미지원 브라우저' });
+  return null;
+}
+
+function requestPlay(camId, kind, cb) {
+  globalSendCommand('play', camId, kind, null, cb);
+}
+
+// --------------------------------------------------------------- 그리드
+function renderGrid() {
+  stopGrid();
+  $('#grid').css('grid-template-columns', 'repeat(' + cols + ', minmax(0, 1fr))');
+  $('.col-btn').removeClass('active').filter('[data-col=' + cols + ']').addClass('active');
+  if (!cameras.length) { $('#empty').show(); return; }
+  var h = '';
+  cameras.forEach(function(c) {
+    h += '<div class="cam-card" data-id="' + c.id + '"><div class="cam-body"></div>' +
+         '<div class="cam-label"><span>' + esc(c.name) + '</span><span class="cam-state"></span></div></div>';
+  });
+  $('#grid').html(h);
+  cameras.forEach(function(c) { mode === 'snap' ? startSnap(c) : startGridLive(c); });
+}
+
+function card(id) { return $('.cam-card[data-id=' + id + ']'); }
+
+function startSnap(c) {
+  var $c = card(c.id);
+  var img = new Image();
+  $c.find('.cam-body').empty().append(img);
+  var next = function(delay) { snapTimers[c.id] = setTimeout(load, delay); };
+  var load = function() {
+    if (document.hidden) { next(1000); return; }
+    var t0 = Date.now();
+    var tmp = new Image();
+    tmp.onload = function() {
+      img.src = tmp.src; $c.find('.cam-err').remove();
+      $c.find('.cam-state').text(new Date().toLocaleTimeString());
+      next(Math.max(300, SNAP_INTERVAL - (Date.now() - t0)));
+    };
+    tmp.onerror = function() {
+      if (!$c.find('.cam-err').length) $c.append('<div class="cam-err">스냅샷 실패 — 재시도 중</div>');
+      next(SNAP_INTERVAL * 2);
+    };
+    tmp.src = AJAX + 'snapshot?id=' + c.id + '&t=' + t0;
+  };
+  load();
+}
+
+function startGridLive(c) {
+  var $c = card(c.id);
+  var video = $('<video muted playsinline autoplay></video>')[0];
+  $c.find('.cam-body').empty().append(video);
+  $c.find('.cam-state').text('연결 중...');
+  requestPlay(c.id, 'sub', function(ret) {
+    if (mode !== 'live') return;
+    if (ret.ret !== 'success') { $c.append('<div class="cam-err">' + esc(ret.msg) + '</div>'); $c.find('.cam-state').text(''); return; }
+    $c.find('.cam-state').text(ret.kind === 'sub' ? 'LIVE' : 'LIVE (메인)');
+    gridHls[c.id] = attachHls(video, ret.url, function() {
+      $c.find('.cam-state').text('재연결...');
+      setTimeout(function() { if (mode === 'live' && gridHls[c.id]) { gridHls[c.id].destroy(); delete gridHls[c.id]; startGridLive(c); } }, 3000);
+    });
+  });
+}
+
+function stopGrid() {
+  Object.keys(snapTimers).forEach(function(k) { clearTimeout(snapTimers[k]); });
+  snapTimers = {};
+  Object.keys(gridHls).forEach(function(k) { if (gridHls[k]) gridHls[k].destroy(); });
+  gridHls = {};
+}
+
+// --------------------------------------------------------------- 크게 보기
+function openPlayer(c, kind) {
+  closePlayer(false);
+  player.cam = c; player.kind = kind;
+  loadPtz(c);
+  $('#player_wrap').show();
+  $('#player_title').text(c.name);
+  $('.kind-btn').removeClass('active').filter('[data-kind=' + kind + ']').addClass('active');
+  $('.kind-btn[data-kind=sub]').prop('disabled', !c.rtsp_sub);
+  $('#player_msg').html('<span><i class="fa fa-spinner fa-spin"></i> 스트림 준비 중...</span>');
+  $('html, body').animate({ scrollTop: $('#player_wrap').offset().top - 70 }, 200);
+  var video = document.getElementById('player');
+  requestPlay(c.id, kind, function(ret) {
+    if (player.cam !== c || player.kind !== kind) return;
+    if (ret.ret !== 'success') { $('#player_msg').html('<span class="text-danger px-3">' + esc(ret.msg) + '</span>'); return; }
+    $('#player_msg').empty();
+    player.hls = attachHls(video, ret.url, function(d) {
+      $('#player_msg').html('<span>연결 끊김 — 재연결 중...</span>');
+      setTimeout(function() { if (player.cam === c && player.kind === kind) openPlayer(c, kind); }, 3000);
+    });
+  });
+}
+
+function closePlayer(hide) {
+  ptzRelease();
+  if (player.hls) { player.hls.destroy(); player.hls = null; }
+  player.cam = null;
+  if (hide !== false) $('#player_wrap').hide();
+}
+
+// --------------------------------------------------------------- PTZ
+var ptzInfo = {};        // cam_id -> 지원 정보
+var ptzMoving = null;    // 이동 중인 { id, sent(이동 명령의 응답 대기용) }
+
+function ptzSend(command, camId, value, cb) {
+  return $.ajax({
+    url: AJAX + 'command', type: 'POST', dataType: 'json', data: { command: command, arg1: camId, arg2: value },
+    success: function(ret) {
+      if (ret.ret !== 'success') notify('PTZ: ' + esc(ret.msg), ret.ret === 'warning' ? 'warning' : 'danger');
+      else if (cb) cb(ret);
+    },
+    error: function() { notify('PTZ 명령 전송 실패', 'danger'); }
+  });
+}
+
+function loadPtz(c) {
+  $('#ptz_panel').hide();
+  if (ptzInfo[c.id]) { showPtz(c); return; }
+  if (!c.host) return;
+  // PTZ가 없거나 ONVIF가 안 되는 카메라는 조용히 패널만 숨긴다
+  $.post(AJAX + 'command', { command: 'ptz_info', arg1: c.id }, function(ret) {
+    if (ret.ret !== 'success') return;
+    ptzInfo[c.id] = ret.data;
+    if (player.cam === c) showPtz(c);
+  }, 'json');
+}
+
+function showPtz(c) {
+  var info = ptzInfo[c.id];
+  $('#ptz_panel').toggle(info.supported);
+  $('#ptz_pad').toggle(info.pan_tilt);
+  $('#ptz_zoom').toggle(info.zoom);
+  $('#ptz_home').toggle(info.home);
+  $('#ptz_preset_div').toggle(info.max_presets > 0);
+  renderPresets(c.id);
+}
+
+function renderPresets(id) {
+  var info = ptzInfo[id], list = info.presets;
+  if (!player.cam || player.cam.id !== id) return;
+  $('#ptz_preset').empty();
+  list.forEach(function(p) { $('#ptz_preset').append($('<option>').val(p.token).text(p.name)); });
+  if (!list.length) $('#ptz_preset').append($('<option>').val('').text('저장된 프리셋 없음'));
+  $('#ptz_goto, #ptz_preset_del').prop('disabled', !list.length);
+  $('#ptz_preset_add').prop('disabled', list.length >= info.max_presets);
+}
+
+function ptzPress(btn) {
+  if (!player.cam || ptzMoving) return;
+  var speed = $('#ptz_speed').val() / 100, d = $(btn).data();
+  var v = { x: (d.x || 0) * speed, y: (d.y || 0) * speed, zoom: (d.zoom || 0) * speed };
+  ptzMoving = { id: player.cam.id, sent: ptzSend('ptz_move', player.cam.id, JSON.stringify(v)) };
+}
+
+function ptzRelease() {
+  if (!ptzMoving) return;
+  var m = ptzMoving;
+  ptzMoving = null;
+  // 짧게 눌러도 정지가 이동보다 먼저 도착하지 않도록 이동 응답 후에 보낸다
+  m.sent.always(function() { ptzSend('ptz_stop', m.id); });
+}
+
+$('#ptz_speed').val(lsGet('ff_onvif_ptz_speed') || 50).on('input', function() {
+  $('#ptz_speed_text').text(this.value + '%'); lsSet('ff_onvif_ptz_speed', this.value);
+}).trigger('input');
+$('.ptz-move').on('pointerdown', function(e) {
+  if (e.button) return;
+  e.preventDefault();
+  ptzPress(this);
+}).on('keydown', function(e) {
+  if ((e.key === ' ' || e.key === 'Enter') && !e.originalEvent.repeat) { e.preventDefault(); ptzPress(this); }
+}).on('keyup blur', ptzRelease).on('contextmenu', function(e) { e.preventDefault(); });
+$(window).on('pointerup pointercancel blur', ptzRelease);
+document.addEventListener('visibilitychange', function() { if (document.hidden) ptzRelease(); });
+// 페이지를 닫으면 일반 요청은 취소될 수 있으므로 beacon으로 정지
+$(window).on('beforeunload pagehide', function() {
+  if (!ptzMoving) return;
+  var f = new FormData();
+  f.append('command', 'ptz_stop'); f.append('arg1', ptzMoving.id);
+  ptzMoving = null;
+  navigator.sendBeacon(AJAX + 'command', f);
+});
+
+$('#ptz_stop').on('click', function() { if (player.cam) ptzSend('ptz_stop', player.cam.id); });
+$('#ptz_home').on('click', function() { if (player.cam) ptzSend('ptz_home', player.cam.id); });
+$('#ptz_goto').on('click', function() { if (player.cam) ptzSend('ptz_goto', player.cam.id, $('#ptz_preset').val()); });
+$('#ptz_preset_add').on('click', function() {
+  if (!player.cam) return;
+  var id = player.cam.id, name = prompt('현재 위치를 저장할 프리셋 이름');
+  if (!name || !name.trim()) return;
+  ptzSend('ptz_preset_save', id, name.trim(), function(ret) { ptzInfo[id].presets = ret.presets; renderPresets(id); notify('프리셋을 저장했습니다.', 'success'); });
+});
+$('#ptz_preset_del').on('click', function() {
+  if (!player.cam) return;
+  var id = player.cam.id;
+  if (!confirm('프리셋 "' + $('#ptz_preset option:selected').text() + '"을(를) 카메라에서 삭제하시겠습니까?')) return;
+  ptzSend('ptz_preset_delete', id, $('#ptz_preset').val(), function(ret) { ptzInfo[id].presets = ret.presets; renderPresets(id); });
+});
+
+$('body').on('click', '.cam-card', function() {
+  var id = $(this).data('id');
+  var c = cameras.find(function(x) { return x.id === id; });
+  if (c) openPlayer(c, 'main');
+});
+$('body').on('click', '.kind-btn', function() { if (player.cam) openPlayer(player.cam, $(this).data('kind')); });
+$('#btn_close').on('click', function() { closePlayer(); });
+$('#btn_fullscreen').on('click', function() {
+  var v = document.getElementById('player');
+  (v.requestFullscreen || v.webkitEnterFullscreen || v.webkitRequestFullscreen).call(v);
+});
+$('#btn_live_edge').on('click', function() {
+  var v = document.getElementById('player');
+  if (player.hls && player.hls.liveSyncPosition) v.currentTime = player.hls.liveSyncPosition;
+  else if (v.seekable.length) v.currentTime = v.seekable.end(v.seekable.length - 1) - 1;
+});
+
+$('.mode-btn').on('click', function() {
+  mode = $(this).data('mode');
+  $('.mode-btn').removeClass('active'); $(this).addClass('active');
+  renderGrid();
+});
+$('.col-btn').on('click', function() { cols = $(this).data('col'); lsSet('ff_onvif_cols', cols); renderGrid(); });
+
+$(window).on('beforeunload', function() { stopGrid(); closePlayer(); });
+$(function() { renderGrid(); });
+</script>
+{% endblock %}

@@ -1,0 +1,74 @@
+{% extends "base.html" %}
+{% block content %}
+<div>
+  {{ macros.m_button_group([['globalSettingSaveBtn', '설정 저장'], ['btn_stop_all', '모든 스트림 중지']]) }}
+
+  <form id="setting" name="setting">
+    {{ macros.setting_checkbox('use_audio', '오디오 사용', value=arg['use_audio'], desc=['G.711(PCMU/PCMA) 오디오를 AAC로 변환해서 같이 내보냅니다. (CPU 부하 매우 낮음)', '오디오가 없는 카메라는 자동으로 영상만 나옵니다.']) }}
+    {{ macros.setting_select('rtsp_transport', 'RTSP 전송 방식', [['tcp', 'TCP (권장)'], ['udp', 'UDP']], col='3', value=arg['rtsp_transport'], desc=['영상이 깨지면 TCP를 사용하세요.']) }}
+    {{ macros.m_hr() }}
+    {{ macros.setting_input_text('hls_time', 'HLS 조각 길이(초)', value=arg['hls_time'], col='3', desc=['작을수록 지연이 줄어듭니다. 실제 조각 길이는 카메라 I-프레임 간격(GOP) 이상이 됩니다.', '지연을 줄이려면 카메라 설정에서 I-프레임 간격을 FPS와 같게(1초) 맞추세요.']) }}
+    {{ macros.setting_input_text('hls_list_size', 'HLS 재생목록 조각 수', value=arg['hls_list_size'], col='3', desc=['기본 4']) }}
+    {{ macros.setting_input_text('idle_timeout', '스트림 자동 중지(초)', value=arg['idle_timeout'], col='3', desc=['보는 사람이 없으면 이 시간 후 ffmpeg를 종료합니다.']) }}
+    {{ macros.setting_input_text('max_streams', '최대 동시 스트림 수', value=arg['max_streams'], col='3', desc=['넘으면 가장 오래 안 본 스트림부터 중지합니다.']) }}
+    {{ macros.m_hr() }}
+    {{ macros.setting_input_text('snapshot_interval', '스냅샷 갱신 간격(초)', value=arg['snapshot_interval'], col='3', desc=['보기 화면 스냅샷 그리드 갱신 간격']) }}
+    {{ macros.setting_select('grid_columns', '그리드 열 수', [['1','1'],['2','2'],['3','3'],['4','4'],['6','6']], col='3', value=arg['grid_columns']) }}
+    {{ macros.m_hr() }}
+    {{ macros.setting_select('m3u_kind', 'M3U 기본 화질', [['main', '메인 스트림'], ['sub', '서브 스트림']], col='3', value=arg['m3u_kind'], desc=['주소 뒤에 &kind=main 또는 &kind=sub를 붙이면 이 설정보다 우선합니다.']) }}
+    {{ macros.setting_input_text('m3u_group', 'M3U 그룹 이름', value=arg['m3u_group'], col='3', desc=['group-title 값']) }}
+  </form>
+
+  {{ macros.m_hr() }}
+  <h5>M3U 주소</h5>
+  {% if arg['apikey'] %}
+  <div class="input-group input-group-sm mb-1">
+    <input type="text" class="form-control" id="m3u_url" readonly>
+    <div class="input-group-append">
+      <button class="btn btn-outline-primary" id="btn_m3u_copy">복사</button>
+      <a class="btn btn-outline-secondary" id="btn_m3u_down" download="ff_onvif.m3u">다운로드</a>
+    </div>
+  </div>
+  <small class="text-muted d-block">TVHeadend, VLC, IPTV 앱 등에 등록하세요. 지금 접속한 주소 기준이며, 재생 주소도 M3U를 받은 주소를 따라갑니다.<br>
+    주소에 API KEY가 들어 있습니다. 이 주소를 아는 사람은 카메라를 볼 수 있으니 공유에 주의하세요.<br>
+    동시에 여러 대를 재생하거나 채널 스캔을 하면 "최대 동시 스트림 수"만큼만 유지됩니다.</small>
+  {% else %}
+  <div class="small text-warning">시스템 설정에서 API KEY 사용을 켜야 M3U를 쓸 수 있습니다. (카메라 영상이 인증 없이 공개되는 것을 막기 위함)</div>
+  {% endif %}
+
+  {{ macros.m_hr() }}
+  <h5>실행 중인 스트림</h5>
+  <div id="status_div" class="small text-muted">-</div>
+</div>
+
+<script type="text/javascript">
+var M3U_APIKEY = {{ (arg['apikey'] or '') | tojson }};
+if (M3U_APIKEY) {
+  var m3u_url = location.origin + '/' + PACKAGE_NAME + '/api/m3u?apikey=' + encodeURIComponent(M3U_APIKEY);
+  $('#m3u_url').val(m3u_url);
+  $('#btn_m3u_down').attr('href', m3u_url);
+}
+$('#btn_m3u_copy').on('click', function(e) {
+  e.preventDefault();
+  $('#m3u_url')[0].select();   // http 접속에서는 navigator.clipboard를 쓸 수 없음
+  notify(document.execCommand('copy') ? '복사했습니다.' : '복사 실패: 직접 선택해서 복사하세요.', 'info');
+});
+
+$("body").on('click', '#btn_stop_all', function(e) {
+  e.preventDefault();
+  globalSendCommand('stop_all', null, null, null, function() { loadStatus(); });
+});
+
+function loadStatus() {
+  globalSendCommand('status', null, null, null, function(ret) {
+    if (!ret.list || ret.list.length == 0) { $('#status_div').text('없음'); return; }
+    var h = '<table class="table table-sm"><tr><th>key</th><th>상태</th><th>실행 시간</th><th>마지막 시청</th></tr>';
+    ret.list.forEach(function(s) {
+      h += '<tr><td>' + s.key + '</td><td>' + (s.running ? '실행 중' : '종료') + '</td><td>' + s.uptime + '초</td><td>' + s.idle + '초 전</td></tr>';
+    });
+    $('#status_div').html(h + '</table>');
+  });
+}
+$(function() { loadStatus(); setInterval(loadStatus, 5000); });
+</script>
+{% endblock %}

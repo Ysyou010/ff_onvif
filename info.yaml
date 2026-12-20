@@ -1,0 +1,7 @@
+title: "ONVIF 카메라"
+version: "0.3.1"
+package_name: "ff_onvif"
+developer: "ysyou"
+description: "ONVIF 카메라를 검색/등록하고 RTSP 스트림을 HLS로 변환해서 웹에서 보는 플러그인 (PTZ 제어, M3U 지원)"
+home: "https://github.com/Ysyou010/ff_onvif"
+more: "https://raw.githubusercontent.com/Ysyou010/ff_onvif/main/README.md"
