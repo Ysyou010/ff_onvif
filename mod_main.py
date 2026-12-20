@@ -105,7 +105,9 @@ class ModuleMain(PluginModuleBase):
                 for d in devices:
                     d['registered'] = (d['host'], int(d['port'])) in known
                 return jsonify({'ret': 'success', 'list': devices,
-                                'msg': f'{len(devices)}대 발견' if devices else '발견된 카메라가 없습니다.'})
+                                'msg': f'{len(devices)}대 발견' if devices else
+                                '발견된 카메라가 없습니다. 카메라의 ONVIF 기능이 켜져 있는지 확인하세요. '
+                                'FlaskFarm을 도커 bridge 네트워크로 실행 중이면 검색이 되지 않으니 IP를 직접 입력하세요.'})
 
             if command == 'probe':
                 data = json.loads(arg1)
@@ -113,7 +115,12 @@ class ModuleMain(PluginModuleBase):
                 if not password and data.get('id'):   # 수정 시 비밀번호 칸을 비워두면 기존 값 사용
                     old = self.get_camera(data['id'])
                     password = old.get('password', '') if old else ''
-                cam = OnvifCamera(data['host'].strip(), data.get('port') or 80, data.get('username', '').strip(), password)
+                xaddr = data.get('xaddr', '')
+                if not xaddr and data.get('id'):
+                    old = self.get_camera(data['id'])
+                    xaddr = old.get('xaddr', '') if old else ''
+                cam = OnvifCamera(data['host'].strip(), data.get('port') or 80, data.get('username', '').strip(),
+                                  password, xaddr)
                 result = cam.probe_all()
                 for p in result['profiles']:
                     p['rtsp'] = p.get('rtsp', '')
@@ -126,7 +133,7 @@ class ModuleMain(PluginModuleBase):
                 if cam is None:
                     cam = {'id': uuid.uuid4().hex[:8]}
                     cams.append(cam)
-                for k in ('name', 'host', 'port', 'username', 'main_token', 'sub_token',
+                for k in ('name', 'host', 'port', 'username', 'main_token', 'sub_token', 'xaddr',
                           'snapshot_uri', 'manufacturer', 'model', 'main_desc', 'sub_desc'):
                     if k in data:
                         cam[k] = str(data[k]).strip()
@@ -243,7 +250,8 @@ class ModuleMain(PluginModuleBase):
         kind = 'sub' if kind == 'sub' and cam.get('rtsp_sub') else 'main'
         url = rtsp_with_auth(cam.get(f'rtsp_{kind}'), cam.get('username'), cam.get('password'))
         key = f"{cam['id']}_{kind}"
-        return key, kind, stream.start(key, url)
+        # 프로필 설명 '코덱 / 해상도 / fps / 오디오'로 오디오 코덱 판단 (빈 칸은 빠지므로 전체에서 찾음)
+        return key, kind, stream.start(key, url, cam.get(f'{kind}_desc') or '')
 
     def ptz_command(self, command, cam_id, value):
         cam = self.get_camera(cam_id)

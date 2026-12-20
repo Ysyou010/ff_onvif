@@ -22,7 +22,7 @@ class _Session:
     def connect(self):
         if self.client is None:
             client = OnvifCamera(self.cam['host'], self.cam.get('port') or 80,
-                                 self.cam.get('username'), self.cam.get('password'))
+                                 self.cam.get('username'), self.cam.get('password'), self.cam.get('xaddr', ''))
             client.sync_time()
             self.info = client.ptz_info(self.cam.get('main_token'))
             self.client = client
@@ -60,7 +60,7 @@ class _Session:
 def _session(cam):
     if not cam.get('host'):
         raise OnvifError('ONVIF 주소(IP)가 없는 카메라입니다.')
-    keys = ('host', 'port', 'username', 'password', 'main_token')
+    keys = ('host', 'port', 'username', 'password', 'main_token', 'xaddr')
     with _sessions_lock:
         s = _sessions.get(cam['id'])
         if s is None or any(s.cam.get(k) != cam.get(k) for k in keys):   # 카메라 정보가 바뀌면 새로 접속

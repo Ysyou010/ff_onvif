@@ -81,7 +81,7 @@ $('body').on('click', '.disc-use', function(e) {
   e.preventDefault();
   var d = $('#disc_div').data('list')[$(this).data('i')];
   resetForm();
-  $('#f_host').val(d.host); $('#f_port').val(d.port);
+  $('#f_host').val(d.host); $('#f_port').val(d.port); probe_meta.xaddr = d.xaddr || '';
   $('#f_name').val(d.name || d.hardware || d.host);
   $('#f_username').focus();
   $('html, body').animate({ scrollTop: $('#form_title').offset().top - 70 }, 200);
@@ -106,7 +106,7 @@ $('#btn_probe').on('click', function(e) {
   globalSendCommand('probe', JSON.stringify(d), null, null, function(ret) {
     if (ret.ret != 'success') { $('#probe_info').html('<span class="text-danger">' + esc(ret.msg) + '</span>'); return; }
     var info = ret.data.info, profiles = ret.data.profiles;
-    probe_meta = { manufacturer: info.Manufacturer, model: info.Model };
+    probe_meta = { manufacturer: info.Manufacturer, model: info.Model, xaddr: ret.data.xaddr || '' };
     $('#probe_info').html('<span class="text-success">' + esc(info.Manufacturer + ' ' + info.Model) + ' (펌웨어 ' + esc(info.FirmwareVersion) + ')</span>');
     var h = '<tr><th>메인</th><th>서브</th><th>프로필</th><th>코덱 / 해상도</th><th>RTSP</th></tr>';
     profiles.forEach(function(p, i) {
@@ -179,7 +179,7 @@ $('body').on('click', '.cam-edit', function(e) {
   $('#f_id').val(c.id); $('#f_name').val(c.name); $('#f_host').val(c.host); $('#f_port').val(c.port || 80);
   $('#f_username').val(c.username); $('#f_rtsp_main').val(c.rtsp_main); $('#f_rtsp_sub').val(c.rtsp_sub); $('#f_snapshot_uri').val(c.snapshot_uri);
   $('#f_password').attr('placeholder', c.has_password ? '(변경 시에만 입력)' : '');
-  probe_meta = { manufacturer: c.manufacturer, model: c.model, main_token: c.main_token, sub_token: c.sub_token, main_desc: c.main_desc, sub_desc: c.sub_desc };
+  probe_meta = { xaddr: c.xaddr || '', manufacturer: c.manufacturer, model: c.model, main_token: c.main_token, sub_token: c.sub_token, main_desc: c.main_desc, sub_desc: c.sub_desc };
   $('#form_title').text('카메라 수정: ' + c.name);
   $('html, body').animate({ scrollTop: $('#form_title').offset().top - 70 }, 200);
 });

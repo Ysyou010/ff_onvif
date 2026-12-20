@@ -134,7 +134,12 @@ def _video_args(transcode):
     return args
 
 
-def _build_cmd(ffmpeg, rtsp_url, directory, transcode=False):
+def audio_is_aac(audio_codec):
+    """ONVIF가 알려준 오디오 코덱이 AAC인지 (AAC는 브라우저가 바로 재생하므로 변환하지 않고 그대로 전달)"""
+    return bool(re.search(r'AAC|MP4A|MPEG4-GENERIC', audio_codec or '', re.I))
+
+
+def _build_cmd(ffmpeg, rtsp_url, directory, transcode=False, audio_codec=''):
     audio = P.ModelSetting.get_bool('use_audio')
     seg_time = str(_setting_int('hls_time', 1))
     list_size = str(_setting_int('hls_list_size', 4))
@@ -147,7 +152,9 @@ def _build_cmd(ffmpeg, rtsp_url, directory, transcode=False):
     if audio:
         cmd += ['-map', '0:a:0?']
     cmd += _video_args(transcode)
-    if audio:
+    if audio and audio_is_aac(audio_codec):
+        cmd += ['-c:a', 'copy']
+    elif audio:
         # G.711(PCMU/PCMA)은 브라우저가 못 읽으므로 AAC로 변환 (8kHz 모노라 부하 미미)
         cmd += ['-c:a', 'aac', '-ar', '16000', '-ac', '1', '-b:a', '48k']
     else:
@@ -162,13 +169,13 @@ def _build_cmd(ffmpeg, rtsp_url, directory, transcode=False):
     return cmd
 
 
-def start(key, rtsp_url):
+def start(key, rtsp_url, audio_codec=''):
     """변환 시작(이미 실행 중이면 재사용). 성공 시 None, 실패 시 에러 메시지 반환"""
     with _lock:
         _starting[key] += 1
     try:
         for attempt in range(1, START_RETRY + 1):
-            err = _start_once(key, rtsp_url)
+            err = _start_once(key, rtsp_url, audio_codec)
             if not err or attempt == START_RETRY or not BUSY_RE.search(err):
                 return err
             P.logger.info(f"[HLS] 카메라가 연결 거부, 재시도 {attempt}/{START_RETRY - 1}: {key}")
@@ -201,7 +208,7 @@ def grab_frame(key, quality=5):
     return r.stdout or None
 
 
-def _launch_locked(key, rtsp_url, ffmpeg, transcode):
+def _launch_locked(key, rtsp_url, ffmpeg, transcode, audio_codec=''):
     max_running = _setting_int('max_streams', 6)
     running = sorted(_jobs, key=lambda k: _jobs[k]['last_access'])
     while len(running) >= max_running:
@@ -212,7 +219,7 @@ def _launch_locked(key, rtsp_url, ffmpeg, transcode):
     os.makedirs(directory, exist_ok=True)
     log_path = os.path.join(directory, 'ffmpeg.log')
     with open(log_path, 'wb') as log_file:
-        proc = subprocess.Popen(_build_cmd(ffmpeg, rtsp_url, directory, transcode), stdin=subprocess.DEVNULL,
+        proc = subprocess.Popen(_build_cmd(ffmpeg, rtsp_url, directory, transcode, audio_codec), stdin=subprocess.DEVNULL,
                                 stdout=subprocess.DEVNULL, stderr=log_file)
     job = {'proc': proc, 'url': rtsp_url, 'last_access': time.time(), 'started': time.time(),
            'transcode': transcode, 'codec': _codecs.get(rtsp_url, '')}
@@ -226,7 +233,7 @@ def _first_segment(key):
     return os.path.join(_dir(key), segs[0]) if segs else ''
 
 
-def _start_once(key, rtsp_url):
+def _start_once(key, rtsp_url, audio_codec=''):
     ensure_watchdog()
     ffmpeg = ffutil.ffmpeg_bin()
     if not ffmpeg:
@@ -243,7 +250,7 @@ def _start_once(key, rtsp_url):
             if job:
                 _stop_locked(key, '(재시작)')
             transcode = _codecs.get(rtsp_url) == 'hevc' and hevc_transcode_enabled() and ffutil.has_encoder('libx264')
-            job = _launch_locked(key, rtsp_url, ffmpeg, transcode)
+            job = _launch_locked(key, rtsp_url, ffmpeg, transcode, audio_codec)
 
     deadline = time.time() + START_TIMEOUT
     while time.time() < deadline:
@@ -261,7 +268,7 @@ def _start_once(key, rtsp_url):
                     else:
                         with _lock:
                             _stop_locked(key, '(H.265 감지 → H.264 변환으로 재시작)')
-                            job = _launch_locked(key, rtsp_url, ffmpeg, True)
+                            job = _launch_locked(key, rtsp_url, ffmpeg, True, audio_codec)
                         deadline = time.time() + START_TIMEOUT
                         continue
         if count >= 2:
