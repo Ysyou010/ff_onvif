@@ -11,7 +11,7 @@ from flask import Response, jsonify, render_template
 from requests.auth import HTTPBasicAuth, HTTPDigestAuth
 
 from .setup import *  # noqa
-from . import capture, m3u, ptz, stream
+from . import capture, ffutil, m3u, ptz, stream
 from .onvif_client import OnvifCamera, OnvifError, discover, mask_url, rtsp_with_auth
 
 SNAPSHOT_CACHE_SEC = 1.0
@@ -43,6 +43,8 @@ class ModuleMain(PluginModuleBase):
             'capture_source': 'main',
             'capture_path': capture.DEFAULT_PATH,
             'capture_keep_days': '30',
+            'hevc_mode': 'transcode',
+            'transcode_max_height': '1080',
         }
 
     # ------------------------------------------------------------------
@@ -367,7 +369,7 @@ class ModuleMain(PluginModuleBase):
         try:
             r = subprocess.run([ffmpeg, '-hide_banner', '-loglevel', 'error',
                                 '-rtsp_transport', P.ModelSetting.get('rtsp_transport') or 'tcp',
-                                '-stimeout', '5000000', '-i', rtsp_with_auth(rtsp, user, pw),
+                                *ffutil.rtsp_timeout_args(5), '-i', rtsp_with_auth(rtsp, user, pw),
                                 '-frames:v', '1', '-q:v', '5', '-f', 'image2', '-c:v', 'mjpeg', 'pipe:1'],
                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
             if r.stdout:

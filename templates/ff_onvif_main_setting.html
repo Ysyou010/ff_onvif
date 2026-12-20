@@ -11,6 +11,8 @@
     {{ macros.setting_input_text('hls_list_size', 'HLS 재생목록 조각 수', value=arg['hls_list_size'], col='3', desc=['기본 4']) }}
     {{ macros.setting_input_text('idle_timeout', '스트림 자동 중지(초)', value=arg['idle_timeout'], col='3', desc=['보는 사람이 없으면 이 시간 후 ffmpeg를 종료합니다.']) }}
     {{ macros.setting_input_text('max_streams', '최대 동시 스트림 수', value=arg['max_streams'], col='3', desc=['넘으면 가장 오래 안 본 스트림부터 중지합니다.']) }}
+    {{ macros.setting_select('hevc_mode', 'H.265 카메라 처리', [['transcode', 'H.264로 변환 (웹에서 재생 가능)'], ['copy', '그대로 전달 (CPU 사용 없음)']], col='5', value=arg.get('hevc_mode', 'transcode'), desc=['웹 브라우저는 H.265 영상을 재생하지 못합니다. 변환하면 CPU를 사용하므로 가능하면 서브 스트림(H.264)을 권장합니다.', '그대로 전달은 VLC 등 외부 플레이어(M3U)로만 볼 때 선택하세요.']) }}
+    {{ macros.setting_input_text('transcode_max_height', '변환 최대 세로 해상도', value=arg.get('transcode_max_height', '1080'), col='3', desc=['H.265 → H.264 변환 시 이 높이보다 크면 줄입니다. (0 = 원본 유지, CPU 부하 큼)']) }}
     {{ macros.m_hr() }}
     {{ macros.setting_input_text('snapshot_interval', '스냅샷 갱신 간격(초)', value=arg['snapshot_interval'], col='3', desc=['보기 화면 스냅샷 그리드 갱신 간격']) }}
     {{ macros.setting_select('grid_columns', '그리드 열 수', [['1','1'],['2','2'],['3','3'],['4','4'],['6','6']], col='3', value=arg['grid_columns']) }}

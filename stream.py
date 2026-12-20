@@ -11,6 +11,7 @@ from urllib.parse import urlencode
 
 from flask import Response, send_file
 
+from . import ffutil
 from .setup import P
 
 try:
@@ -29,6 +30,7 @@ KEY_RE = re.compile(r'^[0-9a-zA-Z]{1,32}_(main|sub)$')
 SEG_RE = re.compile(r'^seg_\d{1,9}\.ts$')
 
 _jobs = {}
+_codecs = {}                # RTSP 주소별 영상 코덱 (첫 조각으로 확인한 결과)
 _starting = Counter()       # 시작(재시도) 중인 key
 _lock = threading.Lock()
 _watchdog_started = False
@@ -113,20 +115,38 @@ def ensure_watchdog():
         threading.Thread(target=_watchdog, daemon=True, name='ff_onvif_watchdog').start()
 
 
-def _build_cmd(ffmpeg, rtsp_url, directory):
+def hevc_transcode_enabled():
+    return (P.ModelSetting.get('hevc_mode') or 'transcode') == 'transcode'
+
+
+def _video_args(transcode):
+    if not transcode:
+        # H.264는 그대로 복사 (CPU 거의 안 씀)
+        return ['-c:v', 'copy']
+    # H.265 → H.264 변환 (브라우저/hls.js는 H.265 TS를 재생하지 못함)
+    seg_time = _setting_int('hls_time', 1)
+    max_h = _setting_int('transcode_max_height', 1080)
+    args = ['-c:v', 'libx264', '-preset', 'veryfast', '-tune', 'zerolatency', '-crf', '23',
+            '-pix_fmt', 'yuv420p', '-sc_threshold', '0',
+            '-force_key_frames', f'expr:gte(t,n_forced*{max(1, seg_time)})']
+    if max_h > 0:
+        args += ['-vf', f"scale=-2:'min({max_h},ih)'"]
+    return args
+
+
+def _build_cmd(ffmpeg, rtsp_url, directory, transcode=False):
     audio = P.ModelSetting.get_bool('use_audio')
     seg_time = str(_setting_int('hls_time', 1))
     list_size = str(_setting_int('hls_list_size', 4))
     cmd = [ffmpeg, '-hide_banner', '-loglevel', 'warning', '-nostdin',
            '-rtsp_transport', P.ModelSetting.get('rtsp_transport') or 'tcp',
-           '-stimeout', '10000000',          # ffmpeg 4.x: 소켓 타임아웃(마이크로초)
+           *ffutil.rtsp_timeout_args(10),
            '-fflags', '+genpts+discardcorrupt',
            '-i', rtsp_url,
            '-map', '0:v:0']
     if audio:
         cmd += ['-map', '0:a:0?']
-    # H.264는 그대로 복사 (CPU 거의 안 씀)
-    cmd += ['-c:v', 'copy']
+    cmd += _video_args(transcode)
     if audio:
         # G.711(PCMU/PCMA)은 브라우저가 못 읽으므로 AAC로 변환 (8kHz 모노라 부하 미미)
         cmd += ['-c:a', 'aac', '-ar', '16000', '-ac', '1', '-b:a', '48k']
@@ -167,7 +187,7 @@ def in_use(cam_id):
 def grab_frame(key, quality=5):
     """재생 중인 스트림의 최신 조각에서 JPG 1장 추출 (카메라에 새로 접속하지 않음). 실패 시 None.
     시청으로 치지 않으므로 last_access는 갱신하지 않는다"""
-    ffmpeg = shutil.which('ffmpeg')
+    ffmpeg = ffutil.ffmpeg_bin()
     segs = [x.strip() for x in _read_playlist(key).splitlines() if x and not x.startswith('#')]
     if not ffmpeg or not segs or not _alive(_jobs.get(key)):
         return None
@@ -181,9 +201,34 @@ def grab_frame(key, quality=5):
     return r.stdout or None
 
 
+def _launch_locked(key, rtsp_url, ffmpeg, transcode):
+    max_running = _setting_int('max_streams', 6)
+    running = sorted(_jobs, key=lambda k: _jobs[k]['last_access'])
+    while len(running) >= max_running:
+        _stop_locked(running.pop(0), f'(동시 스트림 제한 {max_running}개)')
+
+    directory = _dir(key)
+    shutil.rmtree(directory, ignore_errors=True)
+    os.makedirs(directory, exist_ok=True)
+    log_path = os.path.join(directory, 'ffmpeg.log')
+    with open(log_path, 'wb') as log_file:
+        proc = subprocess.Popen(_build_cmd(ffmpeg, rtsp_url, directory, transcode), stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=log_file)
+    job = {'proc': proc, 'url': rtsp_url, 'last_access': time.time(), 'started': time.time(),
+           'transcode': transcode, 'codec': _codecs.get(rtsp_url, '')}
+    _jobs[key] = job
+    P.logger.info(f"[HLS] 시작: {key}" + (' (H.265 → H.264 변환)' if transcode else ''))
+    return job
+
+
+def _first_segment(key):
+    segs = [x.strip() for x in _read_playlist(key).splitlines() if x and not x.startswith('#')]
+    return os.path.join(_dir(key), segs[0]) if segs else ''
+
+
 def _start_once(key, rtsp_url):
     ensure_watchdog()
-    ffmpeg = shutil.which('ffmpeg')
+    ffmpeg = ffutil.ffmpeg_bin()
     if not ffmpeg:
         return 'ffmpeg가 설치되어 있지 않습니다.'
 
@@ -197,25 +242,29 @@ def _start_once(key, rtsp_url):
         else:
             if job:
                 _stop_locked(key, '(재시작)')
-            max_running = _setting_int('max_streams', 6)
-            running = sorted(_jobs, key=lambda k: _jobs[k]['last_access'])
-            while len(running) >= max_running:
-                _stop_locked(running.pop(0), f'(동시 스트림 제한 {max_running}개)')
-
-            directory = _dir(key)
-            shutil.rmtree(directory, ignore_errors=True)
-            os.makedirs(directory, exist_ok=True)
-            log_path = os.path.join(directory, 'ffmpeg.log')
-            with open(log_path, 'wb') as log_file:
-                proc = subprocess.Popen(_build_cmd(ffmpeg, rtsp_url, directory), stdin=subprocess.DEVNULL,
-                                        stdout=subprocess.DEVNULL, stderr=log_file)
-            job = {'proc': proc, 'url': rtsp_url, 'last_access': time.time(), 'started': time.time()}
-            _jobs[key] = job
-            P.logger.info(f"[HLS] 시작: {key}")
+            transcode = _codecs.get(rtsp_url) == 'hevc' and hevc_transcode_enabled() and ffutil.has_encoder('libx264')
+            job = _launch_locked(key, rtsp_url, ffmpeg, transcode)
 
     deadline = time.time() + START_TIMEOUT
     while time.time() < deadline:
-        if _read_playlist(key).count('#EXTINF') >= 2:
+        count = _read_playlist(key).count('#EXTINF')
+        # 첫 조각으로 코덱 확인 (카메라에 추가 접속하지 않음). H.265면 변환으로 다시 시작
+        if count >= 1 and rtsp_url not in _codecs:
+            codec = ffutil.video_codec(_first_segment(key))
+            if codec:
+                _codecs[rtsp_url] = codec
+                job['codec'] = codec
+                P.logger.info(f"[HLS] 영상 코덱: {key} = {codec}")
+                if codec == 'hevc' and not job.get('transcode') and hevc_transcode_enabled():
+                    if not ffutil.has_encoder('libx264'):
+                        P.logger.warning(f"[HLS] H.265 스트림이지만 libx264가 없어 변환할 수 없습니다: {key}")
+                    else:
+                        with _lock:
+                            _stop_locked(key, '(H.265 감지 → H.264 변환으로 재시작)')
+                            job = _launch_locked(key, rtsp_url, ffmpeg, True)
+                        deadline = time.time() + START_TIMEOUT
+                        continue
+        if count >= 2:
             return None
         if not _alive(job):
             break
@@ -271,4 +320,5 @@ def status():
     now = time.time()
     with _lock:
         return [{'key': k, 'running': _alive(j), 'uptime': int(now - j['started']),
-                 'idle': int(now - j['last_access'])} for k, j in _jobs.items()]
+                 'idle': int(now - j['last_access']), 'codec': j.get('codec', ''),
+                 'transcode': bool(j.get('transcode'))} for k, j in _jobs.items()]

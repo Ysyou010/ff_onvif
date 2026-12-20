@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from flask import Response, send_file
 
-from . import stream
+from . import ffutil, stream
 from .setup import P
 from .onvif_client import mask_url, rtsp_with_auth
 
@@ -108,7 +108,7 @@ def capture_one(cam, source=None, tag=''):
     for attempt in range(2):   # 카메라 동시 접속 제한 등으로 실패하면 1회 재시도
         cmd = [ffmpeg, '-hide_banner', '-loglevel', 'error', '-nostdin', '-y',
                '-rtsp_transport', _get('rtsp_transport', 'tcp') or 'tcp',
-               '-stimeout', '8000000', '-i', url,
+               *ffutil.rtsp_timeout_args(8), '-i', url,
                '-an', '-frames:v', '1', '-q:v', '2', path]
         try:
             r = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
