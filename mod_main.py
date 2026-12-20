@@ -1,4 +1,6 @@
+import base64
 import json
+import re
 import shutil
 import subprocess
 import threading
@@ -125,6 +127,9 @@ class ModuleMain(PluginModuleBase):
                 for p in result['profiles']:
                     p['rtsp'] = p.get('rtsp', '')
                 return jsonify({'ret': 'success', 'data': result})
+
+            if command == 'preview':
+                return jsonify(self.preview(json.loads(arg1), arg2))
 
             if command == 'save_camera':
                 data = json.loads(arg1)
@@ -347,6 +352,66 @@ class ModuleMain(PluginModuleBase):
         resp = Response(data, mimetype=mime)
         resp.headers['Cache-Control'] = 'no-store'
         return resp
+
+    def preview(self, data, kind):
+        """저장 전 미리보기: 입력한 계정으로 메인/서브 RTSP 또는 스냅샷 주소에서 사진 1장"""
+        old = self.get_camera(data.get('id')) if data.get('id') else None
+        user = str(data.get('username', '')).strip()
+        pw = data.get('password') or (old.get('password', '') if old else '')   # 수정 시 빈칸이면 기존 값
+        if kind == 'snapshot':
+            uri = str(data.get('snapshot_uri', '')).strip()
+            if not uri:
+                return {'ret': 'error', 'msg': '스냅샷 주소 없음'}
+            t = time.time()
+            last = ''
+            for a in ([HTTPDigestAuth(user, pw), HTTPBasicAuth(user, pw)] if user else [None]):
+                try:
+                    r = requests.get(uri, auth=a, timeout=8, verify=False)
+                except requests.RequestException as e:
+                    return {'ret': 'error', 'msg': f'연결 실패 ({e.__class__.__name__})'}
+                if r.status_code == 200 and r.content[:2] == b'\xff\xd8':
+                    return {'ret': 'success', 'image': base64.b64encode(r.content).decode(),
+                            'elapsed': round(time.time() - t, 1)}
+                last = '인증 실패 (아이디/비밀번호 확인)' if r.status_code == 401 else \
+                    f'HTTP {r.status_code}' + ('' if r.status_code != 200 else ' (JPEG 아님)')
+            return {'ret': 'error', 'msg': last}
+
+        kind = 'sub' if kind == 'sub' else 'main'
+        url = str(data.get(f'rtsp_{kind}', '')).strip()
+        if '****' in url:   # 화면에는 가려진 주소가 가므로 저장된 주소 사용
+            url = old.get(f'rtsp_{kind}', '') if old else ''
+        if not url:
+            return {'ret': 'error', 'msg': 'RTSP 주소 없음'}
+        # 이미 재생 중인 카메라는 동시 접속을 거부할 수 있어 재생 영상에서 추출
+        if old and old.get(f'rtsp_{kind}') == url and f"{old['id']}_{kind}" in stream.in_use(old['id']):
+            frame = stream.grab_frame(f"{old['id']}_{kind}")
+            if frame:
+                return {'ret': 'success', 'image': base64.b64encode(frame).decode(), 'elapsed': 0, 'note': '재생 중인 영상'}
+        ffmpeg = ffutil.ffmpeg_bin()
+        if not ffmpeg:
+            return {'ret': 'error', 'msg': 'ffmpeg가 설치되어 있지 않습니다.'}
+        t = time.time()
+        try:
+            r = subprocess.run([ffmpeg, '-hide_banner', '-loglevel', 'error', '-nostdin',
+                                '-rtsp_transport', P.ModelSetting.get('rtsp_transport') or 'tcp',
+                                *ffutil.rtsp_timeout_args(8), '-i', rtsp_with_auth(url, user, pw),
+                                '-an', '-frames:v', '1', '-vf', "scale='min(960,iw)':-2", '-q:v', '5',
+                                '-f', 'image2', '-c:v', 'mjpeg', 'pipe:1'],
+                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20)
+        except subprocess.TimeoutExpired:
+            return {'ret': 'error', 'msg': '시간 초과 (주소/네트워크 확인)'}
+        if r.stdout[:2] == b'\xff\xd8':
+            return {'ret': 'success', 'image': base64.b64encode(r.stdout).decode(), 'elapsed': round(time.time() - t, 1)}
+        err = mask_url(r.stderr.decode('utf-8', 'ignore')).strip()
+        if '401' in err:
+            msg = '인증 실패 (아이디/비밀번호 확인)'
+        elif re.search(r'404|Not Found', err):
+            msg = '주소가 잘못됐습니다 (404)'
+        elif re.search(r'Connection refused|No route|timed out|Operation timed out', err):
+            msg = '카메라에 연결할 수 없습니다'
+        else:
+            msg = err.splitlines()[-1][-200:] if err else f'exit {r.returncode}'
+        return {'ret': 'error', 'msg': msg}
 
     def _fetch_snapshot(self, cam):
         uri = cam.get('snapshot_uri')
