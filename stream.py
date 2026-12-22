@@ -31,6 +31,7 @@ SEG_RE = re.compile(r'^seg_\d{1,9}\.ts$')
 
 _jobs = {}
 _codecs = {}                # RTSP 주소별 영상 코덱 (첫 조각으로 확인한 결과)
+_shared = {}                # 녹화 중인 key -> 나눠 쓸 로컬 HLS 재생목록 (record.py가 등록)
 _starting = Counter()       # 시작(재시도) 중인 key
 _lock = threading.Lock()
 _watchdog_started = False
@@ -50,6 +51,22 @@ def _read_playlist(key):
             return f.read()
     except OSError:
         return ''
+
+
+def shared(key):
+    return _shared.get(key)
+
+
+def set_shared(key, playlist_path):
+    if playlist_path:
+        _shared[key] = playlist_path
+    else:
+        _codecs.pop(_shared.pop(key, None), None)
+
+
+def active(key):
+    """재생 중인지 (ffmpeg가 방금 죽었어도 아직 정리 전이면 True)"""
+    return key in _jobs
 
 
 def _alive(job):
@@ -139,13 +156,18 @@ def audio_is_aac(audio_codec):
     return bool(re.search(r'AAC|MP4A|MPEG4-GENERIC', audio_codec or '', re.I))
 
 
+def _input_args(url):
+    if not url.startswith('rtsp'):      # 녹화 중인 영상을 나눠 쓰는 로컬 HLS
+        return ['-live_start_index', '-2']
+    return ['-rtsp_transport', P.ModelSetting.get('rtsp_transport') or 'tcp', *ffutil.rtsp_timeout_args(10)]
+
+
 def _build_cmd(ffmpeg, rtsp_url, directory, transcode=False, audio_codec=''):
     audio = P.ModelSetting.get_bool('use_audio')
     seg_time = str(_setting_int('hls_time', 1))
     list_size = str(_setting_int('hls_list_size', 4))
     cmd = [ffmpeg, '-hide_banner', '-loglevel', 'warning', '-nostdin',
-           '-rtsp_transport', P.ModelSetting.get('rtsp_transport') or 'tcp',
-           *ffutil.rtsp_timeout_args(10),
+           *_input_args(rtsp_url),
            '-fflags', '+genpts+discardcorrupt',
            '-i', rtsp_url,
            '-map', '0:v:0']
@@ -186,21 +208,30 @@ def start(key, rtsp_url, audio_codec=''):
 
 
 def in_use(cam_id):
-    """재생 중이거나 시작 중인 key 목록 (서브 우선)"""
+    """재생/녹화 중이거나 시작 중인 key 목록 (서브 우선)"""
     with _lock:
-        return [k for k in (f'{cam_id}_sub', f'{cam_id}_main') if _starting[k] > 0 or _alive(_jobs.get(k))]
+        return [k for k in (f'{cam_id}_sub', f'{cam_id}_main') if _starting[k] > 0 or _alive(_jobs.get(k)) or k in _shared]
+
+
+def _segments(path):
+    try:
+        with open(path, 'r', encoding='utf-8') as f:
+            return [x.strip() for x in f if x.strip() and not x.startswith('#')]
+    except OSError:
+        return []
 
 
 def grab_frame(key, quality=5):
     """재생 중인 스트림의 최신 조각에서 JPG 1장 추출 (카메라에 새로 접속하지 않음). 실패 시 None.
     시청으로 치지 않으므로 last_access는 갱신하지 않는다"""
     ffmpeg = ffutil.ffmpeg_bin()
-    segs = [x.strip() for x in _read_playlist(key).splitlines() if x and not x.startswith('#')]
-    if not ffmpeg or not segs or not _alive(_jobs.get(key)):
+    path = _shared.get(key) or (_playlist_path(key) if _alive(_jobs.get(key)) else '')
+    segs = _segments(path) if path else []
+    if not ffmpeg or not segs:
         return None
     try:
         r = subprocess.run([ffmpeg, '-hide_banner', '-loglevel', 'error', '-nostdin',
-                            '-i', os.path.join(_dir(key), segs[-1]), '-an', '-frames:v', '1',
+                            '-i', os.path.join(os.path.dirname(path), segs[-1]), '-an', '-frames:v', '1',
                             '-q:v', str(quality), '-f', 'image2', '-c:v', 'mjpeg', 'pipe:1'],
                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10)
     except subprocess.TimeoutExpired:

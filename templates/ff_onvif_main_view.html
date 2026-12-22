@@ -14,6 +14,7 @@
     background: linear-gradient(rgba(0,0,0,.65), rgba(0,0,0,0)); pointer-events: none; display: flex; justify-content: space-between; }
   .cam-card .cam-state { font-size: 11px; opacity: .85; }
   .cam-card .cam-err { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: #bbb; font-size: 13px; text-align: center; padding: 10px; }
+  .rec-dot { color: #ff4d4d; font-weight: bold; margin-right: 6px; }
   #player_box { position: relative; background: #000; border-radius: 6px; overflow: hidden; }
   #player_box video { width: 100%; max-height: 80vh; display: block; background: #000; }
   #player_msg { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: #ddd; pointer-events: none; }
@@ -46,6 +47,7 @@
       <div class="btn-group btn-group-sm">
         <button class="btn btn-outline-info kind-btn" data-kind="main">메인</button>
         <button class="btn btn-outline-info kind-btn" data-kind="sub">서브</button>
+        <button class="btn btn-outline-danger" id="btn_record" title="수동 녹화 시작/정지"><i class="fa fa-circle"></i> <span>녹화</span></button>
         <button class="btn btn-outline-secondary" id="btn_live_edge" title="실시간으로 이동"><i class="fa fa-forward"></i></button>
         <button class="btn btn-outline-secondary" id="btn_fullscreen"><i class="fa fa-expand"></i></button>
         <button class="btn btn-outline-danger" id="btn_close"><i class="fa fa-times"></i></button>
@@ -147,7 +149,7 @@ function renderGrid() {
   var h = '';
   cameras.forEach(function(c) {
     h += '<div class="cam-card" data-id="' + c.id + '"><div class="cam-body"></div>' +
-         '<div class="cam-label"><span>' + esc(c.name) + '</span><span class="cam-state"></span></div></div>';
+         '<div class="cam-label"><span>' + esc(c.name) + '</span><span><span class="rec-dot" style="display:none">● REC</span><span class="cam-state"></span></span></div></div>';
   });
   $('#grid').html(h);
   cameras.forEach(function(c) { mode === 'snap' ? startSnap(c) : startGridLive(c); });
@@ -206,6 +208,7 @@ function openPlayer(c, kind) {
   closePlayer(false);
   player.cam = c; player.kind = kind;
   loadPtz(c);
+  renderRec();
   $('#player_wrap').show();
   $('#player_title').text(c.name);
   $('.kind-btn').removeClass('active').filter('[data-kind=' + kind + ']').addClass('active');
@@ -230,6 +233,37 @@ function closePlayer(hide) {
   player.cam = null;
   if (hide !== false) $('#player_wrap').hide();
 }
+
+// --------------------------------------------------------------- 녹화
+var recState = {};
+
+function renderRec() {
+  Object.keys(recState).forEach(function(id) { card(id).find('.rec-dot').toggle(recState[id].recording); });
+  var s = player.cam && recState[player.cam.id];
+  if (!s) return;
+  $('#btn_record').toggleClass('btn-danger', s.recording || s.starting).toggleClass('btn-outline-danger', !(s.recording || s.starting))
+    .attr('title', s.error || '수동 녹화 시작/정지');
+  $('#btn_record span').text(s.manual ? '녹화 정지' : s.recording ? '녹화 중 (예약)' : '녹화');
+}
+
+function loadRec() {
+  if (document.hidden) return;
+  $.post(AJAX + 'command', { command: 'record_status' }, function(ret) {
+    (ret.list || []).forEach(function(s) { recState[s.id] = s; });
+    renderRec();
+  }, 'json');
+}
+
+$('#btn_record').on('click', function() {
+  if (!player.cam) return;
+  var s = recState[player.cam.id] || {};
+  if (s.recording && !s.manual) { notify('상시/예약 녹화 중입니다. 녹화 메뉴에서 설정을 바꾸세요.', 'info'); return; }
+  $.post(AJAX + 'command', { command: s.manual ? 'record_stop' : 'record_start', arg1: player.cam.id }, function(ret) {
+    if (ret.ret !== 'success') { notify(esc(ret.msg), 'danger'); return; }
+    notify(s.manual ? '녹화를 정지했습니다.' : '녹화를 시작합니다. 화면이 잠시 끊길 수 있습니다.', 'success');
+    loadRec(); setTimeout(loadRec, 1500);
+  }, 'json');
+});
 
 // --------------------------------------------------------------- PTZ
 var ptzInfo = {};        // cam_id -> 지원 정보
@@ -355,6 +389,6 @@ $('.mode-btn').on('click', function() {
 $('.col-btn').on('click', function() { cols = $(this).data('col'); lsSet('ff_onvif_cols', cols); renderGrid(); });
 
 $(window).on('beforeunload', function() { stopGrid(); closePlayer(); });
-$(function() { renderGrid(); });
+$(function() { renderGrid(); loadRec(); setInterval(loadRec, 5000); });
 </script>
 {% endblock %}

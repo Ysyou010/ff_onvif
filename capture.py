@@ -69,10 +69,10 @@ def _target_cameras(all_cams):
     return [c for c in all_cams if c['id'] in sel]
 
 
-def cam_dirname(cam):
+def cam_dirname(cam, root=None):
     """폴더 이름: 카메라 이름(파일명에 못 쓰는 문자 제거) + id.
     이미 같은 id로 끝나는 폴더가 있으면 그걸 계속 사용 (카메라 이름을 바꿔도 이어서 저장)"""
-    root = capture_root()
+    root = root or capture_root()
     suffix = f"_{cam['id']}"
     if os.path.isdir(root):
         for d in os.listdir(root):
@@ -104,6 +104,15 @@ def capture_one(cam, source=None, tag=''):
         path = os.path.join(directory, f"{now.strftime('%H%M%S')}_{n}.jpg")
         n += 1
 
+    # 녹화 중이면 카메라에 새로 접속하지 않고 녹화 영상에서 추출
+    key = f"{cam['id']}_{kind}"
+    data = stream.grab_frame(key, quality=2) if stream.shared(key) else None
+    if data:
+        with open(path, 'wb') as f:
+            f.write(data)
+        P.logger.info(f"[캡처]{tag} {cam.get('name')} → {path} (녹화 영상에서 추출)")
+        return True, path
+
     err = ''
     for attempt in range(2):   # 카메라 동시 접속 제한 등으로 실패하면 1회 재시도
         cmd = [ffmpeg, '-hide_banner', '-loglevel', 'error', '-nostdin', '-y',
@@ -120,7 +129,7 @@ def capture_one(cam, source=None, tag=''):
         except subprocess.TimeoutExpired:
             err = '시간 초과'
         # 재생 중이라 카메라가 접속을 거부한 경우: 재생 중인 같은 화질의 영상에서 추출
-        data = stream.grab_frame(f"{cam['id']}_{kind}", quality=2)
+        data = stream.grab_frame(key, quality=2)
         if data:
             with open(path, 'wb') as f:
                 f.write(data)

@@ -1,0 +1,547 @@
+"""카메라 녹화 (수동 / 상시 / 시간대 예약)
+
+같은 스트림의 동시 접속을 거부하는 카메라가 있어, 녹화 중에는 녹화용 ffmpeg 1개만 카메라에 접속한다.
+이 ffmpeg가 녹화 파일과 함께 짧은 로컬 HLS를 만들고, 실시간 보기/스냅샷/캡처는 그 HLS를 나눠 쓴다.
+
+녹화 중에는 <저장 경로>/<카메라>/.rec/*.ts 로 쓰고(갑자기 꺼져도 안 깨짐), 파일이 끝나면
+<저장 경로>/<카메라>/<날짜>/<시분초>.mp4 로 옮겨 담는다(화질 변화 없음).
+"""
+import datetime
+import os
+import re
+import shutil
+import signal
+import subprocess
+import threading
+import time
+import traceback
+from concurrent.futures import ThreadPoolExecutor
+
+from flask import Response, send_file
+
+from . import capture, ffutil, stream
+from .onvif_client import mask_url, rtsp_with_auth
+from .setup import P
+
+DEFAULT_PATH = os.path.join(capture._PATH_DATA, 'ff_onvif_record')
+LIVE_ROOT = os.path.join(capture._PATH_DATA, 'tmp', 'ff_onvif_rec')
+WORK_DIR = '.rec'
+DATE_RE = capture.DATE_RE
+FILE_RE = re.compile(r'^\d{6}(_\d+)?\.mp4$')
+TS_RE = re.compile(r'^(\d{8})_(\d{6})\.ts$')
+CAM_DIR_RE = re.compile(r'_[0-9a-f]{8}$')
+RANGE_RE = re.compile(r'^([01]?\d|2[0-3]):([0-5]\d)[-~](?:([01]?\d|2[0-3]):([0-5]\d)|24:00)$')
+STALL_SEC = 40               # 이 시간 동안 새 영상이 없으면 다시 접속
+RETRY_DELAYS = [3, 5, 10, 30, 60]
+CLEANUP_SEC = 300
+
+_recs = {}                   # cam_id -> 실행 중인 녹화 정보
+_manual = {}                 # cam_id -> 수동 녹화 종료 시각
+_fails = {}                  # cam_id -> {'count', 'next', 'error'}
+_finalizing = set()
+_lock = threading.RLock()
+_wake = threading.Event()
+_stop = threading.Event()
+_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='ff_onvif_remux')
+_thread = None
+_low_disk = False
+
+
+# ---------------------------------------------------------------- 설정
+def _num(name, default):
+    try:
+        return max(0, float(capture._get(name, default)))
+    except (TypeError, ValueError):
+        return float(default)
+
+
+def record_root():
+    root = (capture._get('record_path') or DEFAULT_PATH).strip() or DEFAULT_PATH
+    # 캡처 폴더와 같으면 캡처 정리 기능이 날짜 폴더째 지우므로 분리
+    if os.path.abspath(root) == os.path.abspath(capture.capture_root()):
+        root = os.path.join(root, 'record')
+    return root
+
+
+def parse_ranges(text):
+    """'09:00-18:00, 22:00-07:00' → [(540, 1080), (1320, 420)]"""
+    out = []
+    for part in re.split(r'[,\n]+', text or ''):
+        m = RANGE_RE.match(re.sub(r'\s+', '', part))
+        if m:
+            start = int(m.group(1)) * 60 + int(m.group(2))
+            end = int(m.group(3)) * 60 + int(m.group(4)) if m.group(3) else 1440
+            out.append((start, end))
+    return out
+
+
+def in_ranges(ranges, minute):
+    # 끝이 시작보다 이르면 자정을 넘기는 시간대, 같으면 하루 종일
+    return any(s <= minute < e if s < e else (minute >= s or minute < e) for s, e in ranges)
+
+
+def _selected(cam_id):
+    sel = [x for x in (capture._get('record_cameras') or '').split(',') if x]
+    return 'all' in sel or cam_id in sel
+
+
+def _reason(cam_id, now):
+    """지금 녹화해야 하는 이유. 아니면 ''"""
+    if _manual.get(cam_id, 0) > time.time():
+        return 'manual'
+    mode = capture._get('record_mode', 'off')
+    if not _selected(cam_id):
+        return ''
+    if mode == 'always':
+        return 'always'
+    if mode == 'schedule' and in_ranges(parse_ranges(capture._get('record_schedule')), now.hour * 60 + now.minute):
+        return 'schedule'
+    return ''
+
+
+def _config(cam):
+    """바뀌면 녹화를 다시 시작해야 하는 값들"""
+    kind = 'sub' if capture._get('record_source', 'main') == 'sub' and cam.get('rtsp_sub') else 'main'
+    return {
+        'kind': kind,
+        'url': rtsp_with_auth(cam.get(f'rtsp_{kind}'), cam.get('username'), cam.get('password')),
+        'desc': cam.get(f'{kind}_desc') or '',
+        'audio': str(capture._get('record_audio', 'True')) == 'True',
+        'minutes': int(min(60, max(1, _num('record_segment_min', 10)))),
+        'transport': capture._get('rtsp_transport', 'tcp') or 'tcp',
+        'root': record_root(),
+    }
+
+
+# ---------------------------------------------------------------- 녹화 프로세스
+def _build_cmd(ffmpeg, conf, work, live):
+    if not conf['audio']:
+        audio = ['-an']
+    elif stream.audio_is_aac(conf['desc']):
+        audio = ['-map', '0:a:0?', '-c:a', 'copy']
+    else:
+        audio = ['-map', '0:a:0?', '-c:a', 'aac', '-ar', '16000', '-ac', '1', '-b:a', '48k']
+    common = ['-map', '0:v:0', *audio, '-c:v', 'copy']
+    return [ffmpeg, '-hide_banner', '-loglevel', 'warning', '-nostdin',
+            '-rtsp_transport', conf['transport'], *ffutil.rtsp_timeout_args(10),
+            # 카메라가 보내는 시각이 들쭉날쭉한 기종이 있어(재생이 끊기고 길이가 늘어남) 받은 시각을 기준으로 함
+            '-use_wallclock_as_timestamps', '1', '-fflags', '+discardcorrupt', '-i', conf['url'],
+            # 1) 녹화 파일: 정각 기준으로 나눔
+            *common, '-f', 'segment', '-segment_time', str(conf['minutes'] * 60), '-segment_atclocktime', '1',
+            '-segment_format', 'mpegts', '-reset_timestamps', '1', '-strftime', '1',
+            os.path.join(work, '%Y%m%d_%H%M%S.ts'),
+            # 2) 실시간 보기/스냅샷이 나눠 쓰는 짧은 HLS
+            *common, '-f', 'hls', '-hls_time', '1', '-hls_list_size', '5',
+            '-hls_flags', 'delete_segments+omit_endlist+temp_file+independent_segments',
+            '-hls_segment_filename', os.path.join(live, 'seg_%d.ts'), os.path.join(live, 'index.m3u8')]
+
+
+def _alive(rec):
+    return rec is not None and rec['proc'].poll() is None
+
+
+def _launch(cam, conf, reason):
+    ffmpeg = ffutil.ffmpeg_bin()
+    if not ffmpeg:
+        raise RuntimeError('ffmpeg가 설치되어 있지 않습니다.')
+    key = f"{cam['id']}_{conf['kind']}"
+    cam_dir = os.path.join(conf['root'], capture.cam_dirname(cam, conf['root']))
+    work = os.path.join(cam_dir, WORK_DIR)
+    live = os.path.join(LIVE_ROOT, f'{key}_{int(time.time() * 1000)}')
+    os.makedirs(work, exist_ok=True)
+    os.makedirs(live, exist_ok=True)
+    # 재생이 카메라 연결을 잡고 있으면 녹화가 거부되므로 끊고, 녹화가 시작되면 이어 준다
+    watching = stream.active(key)
+    if watching:
+        stream.stop(key)
+    log_path = os.path.join(live, 'ffmpeg.log')
+    with open(log_path, 'wb') as log_file:
+        proc = subprocess.Popen(_build_cmd(ffmpeg, conf, work, live), stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=log_file)
+    rec = {'proc': proc, 'conf': conf, 'key': key, 'work': work, 'live': live, 'log': log_path,
+           'started': time.time(), 'reason': reason, 'name': cam.get('name'), 'ready': False, 'watching': watching}
+    with _lock:
+        _recs[cam['id']] = rec
+    P.logger.info(f"[녹화] 시작: {cam.get('name')} ({conf['kind']}, {reason})")
+
+
+def _terminate(cam_id, why):
+    with _lock:
+        rec = _recs.pop(cam_id, None)
+    if not rec:
+        return None
+    stream.set_shared(rec['key'], None)
+    if _alive(rec):
+        rec['proc'].terminate()
+        try:
+            rec['proc'].wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            rec['proc'].kill()
+            rec['proc'].wait(timeout=5)
+    shutil.rmtree(rec['live'], ignore_errors=True)
+    _queue_finalize(rec['work'])
+    P.logger.info(f"[녹화] 종료: {rec['name']} ({why})")
+    return rec
+
+
+def _last_log(rec):
+    try:
+        with open(rec['log'], 'r', encoding='utf-8', errors='ignore') as f:
+            return mask_url(f.read()[-1500:]).strip()[-300:]
+    except OSError:
+        return ''
+
+
+def _failed(cam_id, error):
+    count = _fails.get(cam_id, {}).get('count', 0) + 1
+    delay = RETRY_DELAYS[min(count, len(RETRY_DELAYS)) - 1]
+    _fails[cam_id] = {'count': count, 'next': time.time() + delay, 'error': error}
+    P.logger.error(f"[녹화] 중단됨, {delay}초 후 다시 시도 ({count}회): {error}")
+
+
+def _resume_live(key, url, audio_codec):
+    """보던 사람이 있던 재생을 새 영상 원본으로 이어 준다"""
+    def run():
+        err = stream.start(key, url, audio_codec)
+        if err:
+            P.logger.warning(f'[녹화] 재생 이어가기 실패: {key} {err}')
+    threading.Thread(target=run, daemon=True).start()
+
+
+def _check(cam_id, rec):
+    """실행 중인 녹화 점검. 문제가 있으면 에러 메시지"""
+    playlist = os.path.join(rec['live'], 'index.m3u8')
+    if not _alive(rec):
+        return _last_log(rec) or f"ffmpeg 종료 (exit {rec['proc'].returncode})"
+    try:
+        last = os.path.getmtime(playlist)
+    except OSError:
+        last = 0
+    if time.time() - max(last, rec['started']) > STALL_SEC:
+        return f'{STALL_SEC}초 동안 영상이 들어오지 않음'
+    if last and not rec['ready']:
+        rec['ready'] = True
+        _fails.pop(cam_id, None)
+        stream.set_shared(rec['key'], playlist)
+        if rec['watching'] or stream.active(rec['key']):
+            _resume_live(rec['key'], playlist, 'AAC')
+    return ''
+
+
+def _tick(get_cameras):
+    global _low_disk
+    now = datetime.datetime.now()
+    cams = {c['id']: c for c in get_cameras()}
+    for cam_id in [k for k, until in list(_manual.items()) if until <= time.time()]:
+        _manual.pop(cam_id, None)
+
+    wanted = {i: r for i, r in ((i, _reason(i, now)) for i in cams) if r}
+    if wanted:
+        root = record_root()
+        os.makedirs(root, exist_ok=True)
+        low = shutil.disk_usage(root).free < _num('record_min_free_gb', 10) * 1024 ** 3
+        if low != _low_disk:
+            _low_disk = low
+            P.logger.warning('[녹화] 디스크 여유 공간 부족으로 녹화를 멈춥니다.' if low else '[녹화] 디스크 여유 공간 확보, 녹화 재개')
+    else:
+        _low_disk = False
+
+    for cam_id, rec in list(_recs.items()):
+        reason = '' if _low_disk else wanted.get(cam_id, '')
+        if not reason:
+            old = _terminate(cam_id, '디스크 부족' if _low_disk else '녹화 조건 끝')
+            cam = cams.get(cam_id)
+            if cam and stream.active(old['key']):
+                conf = old['conf']
+                _resume_live(old['key'], conf['url'], conf['desc'])
+        elif _config(cams[cam_id]) != rec['conf']:
+            _terminate(cam_id, '설정 변경')
+        else:
+            rec['reason'] = reason
+            error = _check(cam_id, rec)
+            if error:
+                _terminate(cam_id, '오류')
+                _failed(cam_id, f"{rec['name']}: {error}")
+
+    for cam_id in list(_fails):
+        if cam_id not in wanted:
+            _fails.pop(cam_id, None)
+    if _low_disk:
+        return
+    for cam_id, reason in wanted.items():
+        if cam_id in _recs or _fails.get(cam_id, {}).get('next', 0) > time.time():
+            continue
+        try:
+            _launch(cams[cam_id], _config(cams[cam_id]), reason)
+        except Exception as e:
+            _failed(cam_id, f"{cams[cam_id].get('name')}: {e}")
+
+
+def _supervisor(get_cameras):
+    last_cleanup = 0
+    while not _stop.is_set():
+        try:
+            _tick(get_cameras)
+            _scan_finished()
+            if time.time() - last_cleanup > CLEANUP_SEC:
+                last_cleanup = time.time()
+                cleanup_old()
+        except Exception:
+            P.logger.error(traceback.format_exc())
+        _wake.wait(2)
+        _wake.clear()
+    for cam_id in list(_recs):
+        _terminate(cam_id, '플러그인 종료')
+
+
+def _kill_leftovers():
+    """FlaskFarm이 비정상 종료되어 남은 녹화 ffmpeg 정리 (카메라 연결을 계속 잡고 있음)"""
+    mark = (LIVE_ROOT + os.sep).encode()
+    for pid in filter(str.isdigit, os.listdir('/proc') if os.path.isdir('/proc') else []):
+        try:
+            with open(f'/proc/{pid}/cmdline', 'rb') as f:
+                args = f.read().split(b'\0')
+            if os.path.basename(args[0]) == b'ffmpeg' and any(a.startswith(mark) for a in args):
+                os.kill(int(pid), signal.SIGTERM)
+        except OSError:
+            pass
+
+
+def start_supervisor(get_cameras):
+    global _thread
+    if _thread and _thread.is_alive():
+        return
+    _stop.clear()
+    _kill_leftovers()
+    shutil.rmtree(LIVE_ROOT, ignore_errors=True)
+    _thread = threading.Thread(target=_supervisor, args=(get_cameras,), daemon=True, name='ff_onvif_record')
+    _thread.start()
+
+
+def shutdown():
+    _stop.set()
+    _wake.set()
+    if _thread:
+        _thread.join(timeout=20)
+
+
+# ---------------------------------------------------------------- 끝난 파일을 mp4로
+def _queue_finalize(work, skip_newest=False):
+    try:
+        names = sorted(n for n in os.listdir(work) if TS_RE.match(n))
+    except OSError:
+        return
+    for name in names[:-1] if skip_newest else names:
+        path = os.path.join(work, name)
+        with _lock:
+            if path in _finalizing:
+                continue
+            _finalizing.add(path)
+        _pool.submit(_finalize, path)
+
+
+def _scan_finished():
+    root = record_root()
+    if not os.path.isdir(root):
+        return
+    with _lock:
+        active = {r['work'] for r in _recs.values()}
+    for d in os.listdir(root):
+        work = os.path.join(root, d, WORK_DIR)
+        if CAM_DIR_RE.search(d) and os.path.isdir(work):
+            _queue_finalize(work, skip_newest=work in active)
+
+
+def _finalize(path):
+    tmp = path[:-3] + '.part'
+    try:
+        if os.path.getsize(path) == 0:
+            os.remove(path)
+            return
+        ended = os.path.getmtime(path)
+        day, hms = TS_RE.match(os.path.basename(path)).groups()
+        cmd = [ffutil.ffmpeg_bin(), '-hide_banner', '-loglevel', 'error', '-nostdin', '-y',
+               '-fflags', '+genpts', '-i', path, '-map', '0:v:0', '-map', '0:a:0?', '-c', 'copy']
+        if ffutil.video_codec(path) == 'hevc':
+            cmd += ['-tag:v', 'hvc1']        # 이 태그가 있어야 사파리 등에서 H.265 재생 가능
+        cmd += ['-movflags', '+faststart', '-f', 'mp4', tmp]
+        r = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=1800)
+        if r.returncode != 0 or os.path.getsize(tmp) == 0:
+            raise RuntimeError(r.stderr.decode('utf-8', 'ignore')[-300:] or f'exit {r.returncode}')
+        day_dir = os.path.join(os.path.dirname(os.path.dirname(path)), f'{day[:4]}-{day[4:6]}-{day[6:]}')
+        os.makedirs(day_dir, exist_ok=True)
+        dest, n = os.path.join(day_dir, f'{hms}.mp4'), 1
+        while os.path.exists(dest):
+            dest = os.path.join(day_dir, f'{hms}_{n}.mp4')
+            n += 1
+        os.utime(tmp, (ended, ended))        # 수정 시각 = 녹화 끝 시각 (목록에서 길이 계산에 사용)
+        os.replace(tmp, dest)
+        os.remove(path)
+        P.logger.info(f'[녹화] 저장: {dest}')
+    except Exception as e:
+        P.logger.error(f'[녹화] mp4 변환 실패, 원본을 남겨둡니다: {path} {e}')
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+            if os.path.exists(path):
+                os.replace(path, path + '.failed')
+        except OSError:
+            pass
+    finally:
+        with _lock:
+            _finalizing.discard(path)
+
+
+# ---------------------------------------------------------------- 오래된 녹화 정리
+def _all_files():
+    """이 플러그인이 만든 녹화 파일만 [(날짜, 파일명, 경로, 크기)], 오래된 순"""
+    root, out = record_root(), []
+    if not os.path.isdir(root):
+        return out
+    for cam_dir in os.listdir(root):
+        cam_path = os.path.join(root, cam_dir)
+        if not CAM_DIR_RE.search(cam_dir) or not os.path.isdir(cam_path):
+            continue
+        for d in os.listdir(cam_path):
+            if not DATE_RE.match(d):
+                continue
+            for f in os.listdir(os.path.join(cam_path, d)):
+                if FILE_RE.match(f):
+                    path = os.path.join(cam_path, d, f)
+                    try:
+                        out.append((d, f, path, os.path.getsize(path)))
+                    except OSError:
+                        pass
+    return sorted(out)
+
+
+def _remove(path):
+    os.remove(path)
+    try:
+        os.rmdir(os.path.dirname(path))      # 비었을 때만 지워짐
+    except OSError:
+        pass
+
+
+def cleanup_old():
+    files = _all_files()
+    days, max_bytes = int(_num('record_keep_days', 7)), _num('record_max_gb', 100) * 1024 ** 3
+    limit = (datetime.date.today() - datetime.timedelta(days=days)).strftime('%Y-%m-%d') if days else ''
+    total = sum(f[3] for f in files)
+    count = 0
+    for d, _, path, size in files:
+        if not (d < limit or (max_bytes and total > max_bytes)):
+            break
+        try:
+            _remove(path)
+            total -= size
+            count += 1
+        except OSError as e:
+            P.logger.error(f'[녹화] 삭제 실패: {e}')
+    if count:
+        P.logger.info(f'[녹화] 보관 기간/용량 초과로 {count}개 삭제')
+
+
+# ---------------------------------------------------------------- 외부에서 쓰는 기능
+def set_manual(cam_id, on):
+    if on:
+        _manual[cam_id] = time.time() + max(1, _num('record_manual_max', 60)) * 60
+        _fails.pop(cam_id, None)
+    else:
+        _manual.pop(cam_id, None)
+    _wake.set()
+
+
+def live_source(cam_id, kind, timeout=12):
+    """이 화질을 녹화 중이면 나눠 쓸 로컬 HLS 경로, 아니면 None (막 시작했으면 준비될 때까지 기다림)"""
+    deadline = time.time() + timeout
+    while True:
+        rec = _recs.get(cam_id)
+        if not _alive(rec) or rec['key'] != f'{cam_id}_{kind}':
+            return None
+        if rec['ready']:
+            return os.path.join(rec['live'], 'index.m3u8')
+        if time.time() > deadline:
+            return None
+        time.sleep(0.3)
+
+
+def status(cams):
+    out = []
+    for c in cams:
+        rec = _recs.get(c['id'])
+        fail = _fails.get(c['id'])
+        out.append({'id': c['id'], 'name': c.get('name'),
+                    'recording': bool(_alive(rec) and rec['ready']), 'starting': bool(_alive(rec) and not rec['ready']),
+                    'manual': _manual.get(c['id'], 0) > time.time(),
+                    'reason': rec['reason'] if rec else '', 'kind': rec['conf']['kind'] if rec else '',
+                    'uptime': int(time.time() - rec['started']) if rec else 0,
+                    'error': fail['error'] if fail else ''})
+    return out
+
+
+def usage():
+    root = record_root()
+    path = root
+    while not os.path.isdir(path) and os.path.dirname(path) != path:
+        path = os.path.dirname(path)
+    return {'used': sum(f[3] for f in _all_files()), 'free': shutil.disk_usage(path).free, 'low_disk': _low_disk}
+
+
+# ---------------------------------------------------------------- 목록/재생/삭제
+def _cam_dir(cam):
+    root = record_root()
+    return os.path.join(root, capture.cam_dirname(cam, root))
+
+
+def list_dates(cam):
+    d = _cam_dir(cam)
+    if not os.path.isdir(d):
+        return []
+    out = [{'date': x, 'count': len([f for f in os.listdir(os.path.join(d, x)) if FILE_RE.match(f)])}
+           for x in sorted(os.listdir(d), reverse=True) if DATE_RE.match(x)]
+    return [x for x in out if x['count']]
+
+
+def list_files(cam, date):
+    d = os.path.join(_cam_dir(cam), date) if DATE_RE.match(date or '') else ''
+    if not os.path.isdir(d):
+        return []
+    out = []
+    for f in sorted((f for f in os.listdir(d) if FILE_RE.match(f)), reverse=True):
+        st = os.stat(os.path.join(d, f))
+        start = datetime.datetime.strptime(date + f[:6], '%Y-%m-%d%H%M%S').timestamp()
+        out.append({'name': f, 'time': f'{f[0:2]}:{f[2:4]}:{f[4:6]}', 'size': st.st_size,
+                    'duration': max(0, int(st.st_mtime - start))})
+    return out
+
+
+def _safe_file(cam, date, name):
+    if not DATE_RE.match(date or '') or not FILE_RE.match(name or ''):
+        return None
+    path = os.path.join(_cam_dir(cam), date, name)
+    return path if os.path.isfile(path) else None
+
+
+def send_video(cam, date, name, download=False):
+    path = _safe_file(cam, date, name)
+    if not path:
+        return Response('없음', status=404)
+    # conditional: 브라우저의 구간 요청(Range)을 처리해야 탐색이 된다
+    return send_file(path, mimetype='video/mp4', as_attachment=download, conditional=True,
+                     download_name=f'{capture.cam_dirname(cam, record_root())}_{date}_{name}')
+
+
+def delete_file(cam, date, name):
+    path = _safe_file(cam, date, name)
+    if not path:
+        return False
+    _remove(path)
+    return True
+
+
+def delete_date(cam, date):
+    files = list_files(cam, date)
+    for f in files:
+        delete_file(cam, date, f['name'])
+    return bool(files)

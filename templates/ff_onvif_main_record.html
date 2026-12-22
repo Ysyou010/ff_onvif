@@ -1,0 +1,205 @@
+{% extends "base.html" %}
+{% block content %}
+<style>
+  .onvif-section { border: 1px solid rgba(128,128,128,.3); border-radius: 6px; padding: 14px; margin-bottom: 18px; }
+  #rec_cams label { margin-right: 14px; font-weight: normal; }
+  #rec_video { width: 100%; max-height: 70vh; background: #000; display: block; }
+  .rec-row { cursor: pointer; }
+  .rec-row.active { background: rgba(0,123,255,.18); }
+  .rec-on { color: #e53935; font-weight: bold; }
+</style>
+
+<div>
+  <!-- 상태 -->
+  <div class="onvif-section">
+    <h5>녹화 상태</h5>
+    <div id="r_status"></div>
+    <div id="r_usage" class="small text-muted"></div>
+  </div>
+
+  <!-- 녹화 보기 -->
+  <div class="onvif-section">
+    <div class="d-flex flex-wrap align-items-center mb-2">
+      <h5 class="mb-0 mr-3">녹화 보기</h5>
+      <select class="form-control form-control-sm mr-2 mb-1" id="g_cam" style="width:auto"></select>
+      <select class="form-control form-control-sm mr-2 mb-1" id="g_date" style="width:auto"></select>
+      <button class="btn btn-sm btn-outline-secondary mr-2 mb-1" id="btn_refresh"><i class="fa fa-sync-alt"></i></button>
+      <button class="btn btn-sm btn-outline-danger mb-1" id="btn_del_date"><i class="fa fa-trash"></i> 이 날짜 전체 삭제</button>
+    </div>
+    <div id="v_wrap" class="mb-2" style="display:none">
+      <video id="rec_video" controls playsinline></video>
+      <div id="v_msg" class="small text-warning"></div>
+    </div>
+    <div id="g_info" class="small text-muted mb-2"></div>
+    <div style="max-height:420px; overflow-y:auto"><table class="table table-sm mb-0"><tbody id="g_list"></tbody></table></div>
+  </div>
+
+  <!-- 설정 -->
+  <div class="onvif-section">
+    <div class="d-flex justify-content-between align-items-center mb-2">
+      <h5 class="mb-0">녹화 설정</h5>
+      <button class="btn btn-sm btn-outline-primary" id="globalSettingSaveBtn"><i class="fa fa-save"></i> 설정 저장</button>
+    </div>
+    <form id="setting" name="setting">
+      {{ macros.setting_select('record_mode', '자동 녹화', [['off', '사용 안 함 (수동 녹화만)'], ['always', '상시 녹화'], ['schedule', '시간대 예약 녹화']], col='4', value=arg['record_mode']) }}
+      {{ macros.setting_input_text('record_schedule', '예약 시간대', value=arg['record_schedule'], placeholder='09:00-18:00, 22:00-07:00', desc=['자동 녹화가 "시간대 예약 녹화"일 때 매일 이 시간대에 녹화합니다. 쉼표로 여러 개를 쓸 수 있고, 자정을 넘겨도 됩니다.']) }}
+      <input type="hidden" id="record_cameras" name="record_cameras" value="{{ arg['record_cameras'] }}">
+      {{ macros.setting_select('record_source', '녹화 화질', [['main', '메인 스트림 (고화질)'], ['sub', '서브 스트림 (저화질, 용량 작음)']], col='4', value=arg['record_source']) }}
+      {{ macros.setting_checkbox('record_audio', '소리도 녹음', value=arg['record_audio']) }}
+      {{ macros.setting_input_text('record_segment_min', '파일 길이(분)', value=arg['record_segment_min'], col='3', desc=['1~60. 정각 기준으로 나눕니다. 예: 10 → 00분, 10분, 20분...']) }}
+      {{ macros.setting_input_text('record_manual_max', '수동 녹화 자동 정지(분)', value=arg['record_manual_max'], col='3', desc=['정지를 잊어도 이 시간이 지나면 멈춥니다.']) }}
+      {{ macros.m_hr() }}
+      {{ macros.setting_input_text('record_path', '저장 경로', value=arg['record_path'], desc=['컨테이너 내부 경로. 하위에 카메라이름_id/날짜/시분초.mp4 로 저장됩니다.']) }}
+      {{ macros.setting_input_text('record_keep_days', '보관 기간(일)', value=arg['record_keep_days'], col='3', desc=['지난 녹화는 자동 삭제. 0이면 기간으로 삭제하지 않습니다.']) }}
+      {{ macros.setting_input_text('record_max_gb', '최대 용량(GB)', value=arg['record_max_gb'], col='3', desc=['전체 녹화가 이 용량을 넘으면 오래된 것부터 자동 삭제. 0이면 제한 없음.']) }}
+      {{ macros.setting_input_text('record_min_free_gb', '최소 디스크 여유(GB)', value=arg['record_min_free_gb'], col='3', desc=['디스크 여유 공간이 이보다 적으면 녹화를 멈춥니다.']) }}
+    </form>
+    <!-- 체크박스는 form 밖에 둔다 (프레임워크 getFormdata가 form 안 체크박스 값을 True/False로 바꿈) -->
+    <div class="row" style="padding-top:10px; padding-bottom:10px">
+      <div class="col-sm-3 text-sm-right"><strong>자동 녹화할 카메라</strong></div>
+      <div class="col-sm-9"><div id="rec_cams"></div></div>
+    </div>
+  </div>
+</div>
+
+<script type="text/javascript">
+var cameras = {{ arg['cameras_json'] | safe }};
+var AJAX = '/' + PACKAGE_NAME + '/ajax/' + MODULE_NAME + '/';
+var REASON = { manual: '수동', always: '상시', schedule: '예약' };
+var files = [], cur = -1, tick = 0;
+
+function esc(s) { return $('<div>').text(s == null ? '' : String(s)).html(); }
+function lsGet(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
+function lsSet(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
+function gb(n) { return n >= 1073741824 ? (n / 1073741824).toFixed(1) + 'GB' : (n / 1048576).toFixed(1) + 'MB'; }
+function dur(s) {
+  var h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60);
+  return (h ? h + '시간 ' : '') + (h || m ? m + '분 ' : '') + s % 60 + '초';
+}
+function send(command, a1, a2, a3, cb) {
+  $.post(AJAX + 'command', { command: command, arg1: a1, arg2: a2, arg3: a3 }, function(ret) {
+    if (ret.ret !== 'success') { notify(esc(ret.msg), 'danger'); return; }
+    if (cb) cb(ret);
+  }, 'json').fail(function() { notify('요청 실패', 'danger'); });
+}
+
+// ---------------- 카메라 선택 ----------------
+function renderCamChecks() {
+  var sel = ($('#record_cameras').val() || '').split(',').filter(Boolean);
+  var all = sel.indexOf('all') >= 0;
+  var h = '<label><input type="checkbox" class="cc-all"' + (all ? ' checked' : '') + '> 전체 (새로 추가되는 카메라 포함)</label><br>';
+  cameras.forEach(function(c) {
+    h += '<label><input type="checkbox" class="cc" value="' + c.id + '"' + (all || sel.indexOf(c.id) >= 0 ? ' checked' : '') + (all ? ' disabled' : '') + '> ' + esc(c.name) + '</label>';
+  });
+  $('#rec_cams').html(cameras.length ? h : '<span class="text-muted small">등록된 카메라가 없습니다.</span>');
+}
+$('body').on('change', '.cc-all, .cc', function() {
+  $('#record_cameras').val($('.cc-all').is(':checked') ? 'all' : $('.cc:checked').map(function() { return this.value; }).get().join(','));
+  renderCamChecks();
+});
+
+// ---------------- 상태 ----------------
+function loadStatus() {
+  if (document.hidden) return;
+  // 용량 계산은 파일이 많으면 무거우므로 가끔만
+  $.post(AJAX + 'command', { command: 'record_status', arg1: tick++ % 10 === 0 ? 'usage' : '' }, function(ret) {
+    var h = '<table class="table table-sm mb-2">';
+    (ret.list || []).forEach(function(s) {
+      var state = s.recording ? '<span class="rec-on">● 녹화 중</span> ' + REASON[s.reason] + ', ' + (s.kind === 'sub' ? '서브' : '메인') + ', ' + dur(s.uptime)
+        : s.starting ? '연결 중...' : s.error ? '<span class="text-danger">다시 시도 중: ' + esc(s.error) + '</span>' : '<span class="text-muted">대기</span>';
+      h += '<tr><td>' + esc(s.name) + '</td><td>' + state + '</td><td class="text-right">' +
+        '<button class="btn btn-sm ' + (s.manual ? 'btn-danger' : 'btn-outline-danger') + ' btn-rec" data-id="' + s.id + '" data-on="' + (s.manual ? 1 : 0) + '">' +
+        (s.manual ? '<i class="fa fa-stop"></i> 수동 녹화 정지' : '<i class="fa fa-circle"></i> 수동 녹화') + '</button></td></tr>';
+    });
+    $('#r_status').html(h + '</table>');
+    if (ret.usage) {
+      $('#r_usage').html('녹화 용량 ' + gb(ret.usage.used) + ' / 디스크 여유 ' + gb(ret.usage.free) +
+        (ret.usage.low_disk ? ' <span class="text-danger">— 여유 공간이 부족해 녹화를 멈췄습니다.</span>' : ''));
+    }
+  }, 'json');
+}
+$('body').on('click', '.btn-rec', function() {
+  var on = $(this).data('on') == 1, id = $(this).data('id');
+  $(this).prop('disabled', true);
+  send(on ? 'record_stop' : 'record_start', id, null, null, function() {
+    setTimeout(loadStatus, 1000);
+    if (on) setTimeout(function() { if (curCam() == id) loadDates(); }, 5000);
+  });
+});
+
+// ---------------- 목록 / 재생 ----------------
+function curCam() { return $('#g_cam').val(); }
+function url(f, dl) { return AJAX + 'record_video?id=' + curCam() + '&date=' + $('#g_date').val() + '&name=' + f.name + (dl ? '&dl=1' : ''); }
+
+function closeVideo() {
+  cur = -1;
+  var v = $('#rec_video')[0];
+  v.pause(); v.removeAttribute('src'); v.load();
+  $('#v_wrap').hide();
+}
+
+function loadDates() {
+  if (!curCam()) return;
+  var prev = $('#g_date').val();
+  send('record_dates', curCam(), null, null, function(ret) {
+    var h = (ret.list || []).map(function(d) { return '<option value="' + d.date + '">' + d.date + ' (' + d.count + ')</option>'; }).join('');
+    $('#g_date').html(h || '<option value="">녹화 없음</option>');
+    if (prev && $('#g_date option[value="' + prev + '"]').length) $('#g_date').val(prev);
+    loadFiles();
+  });
+}
+
+function loadFiles() {
+  var date = $('#g_date').val();
+  var playing = cur >= 0 && files[cur] ? files[cur].name : null;
+  if (!date) { files = []; closeVideo(); $('#g_list').empty(); $('#g_info').text('녹화 중인 파일은 끝난 뒤 목록에 나타납니다.'); return; }
+  send('record_files', curCam(), date, null, function(ret) {
+    files = ret.list || [];
+    cur = files.findIndex(function(f) { return f.name === playing; });
+    $('#g_info').text(files.length + '개, ' + gb(files.reduce(function(a, f) { return a + f.size; }, 0)) + ' (녹화 중인 파일은 끝난 뒤 목록에 나타납니다)');
+    $('#g_list').html(files.map(function(f, i) {
+      return '<tr class="rec-row' + (i === cur ? ' active' : '') + '" data-i="' + i + '"><td><i class="fa fa-play"></i> ' + f.time + '</td><td>' + dur(f.duration) + '</td><td>' + gb(f.size) + '</td><td class="text-right">' +
+        '<a class="btn btn-sm btn-outline-primary btn-down" href="' + url(f, true) + '"><i class="fa fa-download"></i></a> ' +
+        '<button class="btn btn-sm btn-outline-danger btn-del"><i class="fa fa-trash"></i></button></td></tr>';
+    }).join(''));
+  });
+}
+
+function play(i) {
+  if (i < 0 || i >= files.length) return;
+  cur = i;
+  $('.rec-row').removeClass('active').filter('[data-i=' + i + ']').addClass('active');
+  $('#v_msg').text('');
+  $('#v_wrap').show();
+  var v = $('#rec_video')[0];
+  v.src = url(files[i]);
+  v.play().catch(function() {});
+}
+$('body').on('click', '.rec-row', function(e) { if (!$(e.target).closest('.btn').length) play($(this).data('i')); });
+$('#rec_video').on('ended', function() { play(cur - 1); })   // 최신순 목록이라 다음 시간은 앞 번호
+  .on('error', function() { if (cur >= 0) $('#v_msg').text('재생할 수 없습니다. H.265 영상이면 다운로드해서 VLC 등으로 보세요.'); });
+$('body').on('click', '.btn-del', function() {
+  var i = $(this).closest('tr').data('i'), f = files[i];
+  if (!confirm(f.time + ' 녹화를 삭제할까요?')) return;
+  if (i === cur) closeVideo();
+  send('record_delete', curCam(), $('#g_date').val(), f.name, loadDates);
+});
+$('#btn_del_date').on('click', function() {
+  var date = $('#g_date').val(); if (!date || !confirm(date + ' 녹화를 모두 삭제할까요?')) return;
+  closeVideo();
+  send('record_delete_date', curCam(), date, null, loadDates);
+});
+$('#g_cam').on('change', function() { lsSet('ff_onvif_rcam', curCam()); closeVideo(); loadDates(); });
+$('#g_date').on('change', function() { closeVideo(); loadFiles(); });
+$('#btn_refresh').on('click', loadDates);
+
+$(function() {
+  renderCamChecks();
+  $('#g_cam').html(cameras.map(function(c) { return '<option value="' + c.id + '">' + esc(c.name) + '</option>'; }).join(''));
+  var saved = lsGet('ff_onvif_rcam');
+  if (saved && cameras.some(function(c) { return c.id === saved; })) $('#g_cam').val(saved);
+  loadDates();
+  loadStatus(); setInterval(loadStatus, 3000);
+});
+</script>
+{% endblock %}

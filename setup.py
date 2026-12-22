@@ -12,6 +12,7 @@ setting = {
         "list": [
             {"uri": "main/view", "name": "보기"},
             {"uri": "main/capture", "name": "캡처"},
+            {"uri": "main/record", "name": "녹화"},
             {"uri": "main/camera", "name": "카메라 관리"},
             {"uri": "main/setting", "name": "설정"},
             {"uri": "log", "name": "로그"},

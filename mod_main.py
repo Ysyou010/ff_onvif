@@ -13,7 +13,7 @@ from flask import Response, jsonify, render_template
 from requests.auth import HTTPBasicAuth, HTTPDigestAuth
 
 from .setup import *  # noqa
-from . import capture, ffutil, m3u, ptz, stream
+from . import capture, ffutil, m3u, ptz, record, stream
 from .onvif_client import OnvifCamera, OnvifError, discover, mask_url, rtsp_with_auth
 
 SNAPSHOT_CACHE_SEC = 1.0
@@ -45,6 +45,17 @@ class ModuleMain(PluginModuleBase):
             'capture_source': 'main',
             'capture_path': capture.DEFAULT_PATH,
             'capture_keep_days': '30',
+            'record_mode': 'off',
+            'record_schedule': '',
+            'record_cameras': 'all',
+            'record_source': 'main',
+            'record_audio': 'True',
+            'record_segment_min': '10',
+            'record_manual_max': '60',
+            'record_path': record.DEFAULT_PATH,
+            'record_keep_days': '7',
+            'record_max_gb': '100',
+            'record_min_free_gb': '10',
             'hevc_mode': 'transcode',
             'transcode_max_height': '1080',
         }
@@ -79,8 +90,10 @@ class ModuleMain(PluginModuleBase):
     def plugin_load(self):
         stream.ensure_watchdog()
         capture.start_scheduler(self.get_cameras)
+        record.start_supervisor(self.get_cameras)
 
     def plugin_unload(self):
+        record.shutdown()
         stream.stop_all()
 
     def process_menu(self, sub, req):
@@ -238,6 +251,38 @@ class ModuleMain(PluginModuleBase):
                 ok = bool(cam) and capture.delete_date(cam, arg2)
                 return jsonify({'ret': 'success' if ok else 'error', 'msg': '삭제했습니다.' if ok else '삭제 실패'})
 
+            # ---------------- 녹화 ----------------
+            if command in ('record_start', 'record_stop'):
+                cam = self.get_camera(arg1)
+                if not cam:
+                    return jsonify({'ret': 'error', 'msg': '카메라 없음'})
+                record.set_manual(cam['id'], command == 'record_start')
+                return jsonify({'ret': 'success'})
+
+            if command == 'record_status':
+                ret = {'ret': 'success', 'list': record.status(self.get_cameras())}
+                if arg1 == 'usage':
+                    ret['usage'] = record.usage()
+                return jsonify(ret)
+
+            if command == 'record_dates':
+                cam = self.get_camera(arg1)
+                return jsonify({'ret': 'success', 'list': record.list_dates(cam) if cam else []})
+
+            if command == 'record_files':
+                cam = self.get_camera(arg1)
+                return jsonify({'ret': 'success', 'list': record.list_files(cam, arg2) if cam else []})
+
+            if command == 'record_delete':
+                cam = self.get_camera(arg1)
+                ok = bool(cam) and record.delete_file(cam, arg2, arg3)
+                return jsonify({'ret': 'success' if ok else 'error', 'msg': None if ok else '삭제 실패'})
+
+            if command == 'record_delete_date':
+                cam = self.get_camera(arg1)
+                ok = bool(cam) and record.delete_date(cam, arg2)
+                return jsonify({'ret': 'success' if ok else 'error', 'msg': '삭제했습니다.' if ok else '삭제 실패'})
+
             if command == 'stop_all':
                 stream.stop_all()
                 return jsonify({'ret': 'success', 'msg': '모든 스트림을 중지했습니다.'})
@@ -255,6 +300,10 @@ class ModuleMain(PluginModuleBase):
         kind = 'sub' if kind == 'sub' and cam.get('rtsp_sub') else 'main'
         url = rtsp_with_auth(cam.get(f'rtsp_{kind}'), cam.get('username'), cam.get('password'))
         key = f"{cam['id']}_{kind}"
+        # 녹화 중이면 카메라에 또 접속하지 않고 녹화 영상을 나눠 쓴다 (녹화 쪽에서 이미 AAC로 변환됨)
+        shared = record.live_source(cam['id'], kind)
+        if shared:
+            return key, kind, stream.start(key, shared, 'AAC')
         # 프로필 설명 '코덱 / 해상도 / fps / 오디오'로 오디오 코덱 판단 (빈 칸은 빠지므로 전체에서 찾음)
         return key, kind, stream.start(key, url, cam.get(f'{kind}_desc') or '')
 
@@ -319,6 +368,12 @@ class ModuleMain(PluginModuleBase):
                 return stream.segment(req.args.get('key', ''), req.args.get('name', ''))
             if sub == 'snapshot':
                 return self.snapshot(req.args.get('id', ''))
+            if sub == 'record_video':
+                cam = self.get_camera(req.args.get('id', ''))
+                if not cam:
+                    return Response('no camera', status=404)
+                return record.send_video(cam, req.args.get('date', ''), req.args.get('name', ''),
+                                         download=req.args.get('dl') == '1')
             if sub == 'capture_img':
                 cam = self.get_camera(req.args.get('id', ''))
                 if not cam:
