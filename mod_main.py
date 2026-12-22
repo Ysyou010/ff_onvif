@@ -107,7 +107,7 @@ class ModuleMain(PluginModuleBase):
             arg.pop('cameras', None)
             cams = [self.public_camera(c) for c in self.get_cameras()]
             arg['cameras_json'] = json.dumps(cams, ensure_ascii=False).replace('<', '\\u003c')
-            if sub == 'record':
+            if sub == 'record_setting':
                 conf = record.cam_settings([c['id'] for c in cams])
                 arg['record_modes_json'] = json.dumps(conf, ensure_ascii=False).replace('<', '\\u003c')
             if sub == 'setting':

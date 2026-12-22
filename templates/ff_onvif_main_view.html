@@ -257,7 +257,7 @@ function loadRec() {
 $('#btn_record').on('click', function() {
   if (!player.cam) return;
   var s = recState[player.cam.id] || {};
-  if (s.recording && !s.manual && s.reason !== 'motion') { notify('상시/예약 녹화 중입니다. 녹화 메뉴에서 설정을 바꾸세요.', 'info'); return; }
+  if (s.recording && !s.manual && s.reason !== 'motion') { notify('상시/예약 녹화 중입니다. 녹화 설정에서 바꾸세요.', 'info'); return; }
   $.post(AJAX + 'command', { command: s.manual ? 'record_stop' : 'record_start', arg1: player.cam.id }, function(ret) {
     if (ret.ret !== 'success') { notify(esc(ret.msg), 'danger'); return; }
     notify(s.manual ? '녹화를 정지했습니다.' : '녹화를 시작합니다. 화면이 잠시 끊길 수 있습니다.', 'success');

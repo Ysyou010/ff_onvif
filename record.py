@@ -94,7 +94,7 @@ def cam_settings(cam_ids):
     try:
         saved = json.loads(capture._get('record_modes') or 'null')
     except ValueError:
-        P.logger.error('[녹화] 카메라별 설정을 읽을 수 없습니다. 녹화 메뉴에서 다시 저장하세요.')
+        P.logger.error('[녹화] 카메라별 설정을 읽을 수 없습니다. 녹화 설정에서 다시 저장하세요.')
         saved = {}
     if not isinstance(saved, dict):
         # 카메라별 설정을 저장하기 전: 예전의 공통 설정(방식 1개 + 선택한 카메라)을 이어받음

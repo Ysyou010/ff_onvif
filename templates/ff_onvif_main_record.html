@@ -1,30 +1,13 @@
 {% extends "base.html" %}
 {% block content %}
 <style>
-  .onvif-section { border: 1px solid rgba(128,128,128,.3); border-radius: 6px; padding: 14px; margin-bottom: 18px; }
-  .cam-box { border: 1px solid rgba(128,128,128,.3); border-radius: 6px; padding: 10px 12px; margin-bottom: 8px; }
-  .cam-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-  .cam-head strong { flex: 1 1 120px; }
-  .cam-head select { width: auto; }
-  .cam-times { margin-top: 10px; }
-  .day-bar { position: relative; height: 16px; border-radius: 4px; background: rgba(128,128,128,.25); overflow: hidden; }
-  .day-bar span { position: absolute; top: 0; bottom: 0; background: #28a745; }
-  .day-scale { display: flex; justify-content: space-between; font-size: 11px; opacity: .7; margin-bottom: 6px; }
-  .range-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 6px; }
-  .range-row input { width: 130px; }
   #rec_video { width: 100%; max-height: 70vh; background: #000; display: block; }
   .rec-row { cursor: pointer; }
   .rec-row.active { background: rgba(0,123,255,.18); }
-  .rec-on { color: #e53935; font-weight: bold; }
 </style>
 
 <div>
-  <!-- 상태 -->
-  <div class="onvif-section">
-    <h5>녹화 상태</h5>
-    <div id="r_status"></div>
-    <div id="r_usage" class="small text-muted"></div>
-  </div>
+  {% include 'ff_onvif_record_status.html' %}
 
   <!-- 녹화 보기 -->
   <div class="onvif-section">
@@ -42,185 +25,14 @@
     <div id="g_info" class="small text-muted mb-2"></div>
     <div style="max-height:420px; overflow-y:auto"><table class="table table-sm mb-0"><tbody id="g_list"></tbody></table></div>
   </div>
-
-  <!-- 설정 -->
-  <div class="onvif-section">
-    <div class="d-flex justify-content-between align-items-center mb-2">
-      <h5 class="mb-0">녹화 설정</h5>
-      <button class="btn btn-sm btn-outline-primary" id="globalSettingSaveBtn"><i class="fa fa-save"></i> 설정 저장</button>
-    </div>
-    <strong>카메라별 녹화 방식</strong>
-    <div id="cam_modes" class="mt-2"></div>
-    <div class="small text-muted mb-3">수동 녹화 버튼은 어떤 방식을 골라도 쓸 수 있습니다. 바꾼 뒤 "설정 저장"을 누르세요.</div>
-    <strong>공통 설정</strong>
-    <form id="setting" name="setting">
-      <input type="hidden" id="record_modes" name="record_modes" value="">
-      {{ macros.setting_input_text('record_motion_pre', '감지 전 녹화(초)', value=arg['record_motion_pre'], col='3', desc=['움직임이 감지되기 이만큼 전부터 저장합니다.']) }}
-      {{ macros.setting_input_text('record_motion_post', '감지 후 녹화(초)', value=arg['record_motion_post'], col='3', desc=['움직임이 끝난 뒤 이만큼 더 저장합니다. 그 안에 다시 움직이면 한 파일로 이어집니다.']) }}
-      {{ macros.setting_checkbox('record_audio', '소리도 녹음', value=arg['record_audio']) }}
-      {{ macros.setting_input_text('record_segment_min', '파일 길이(분)', value=arg['record_segment_min'], col='3', desc=['1~60. 정각 기준으로 나눕니다. 예: 10 → 00분, 10분, 20분...']) }}
-      {{ macros.setting_input_text('record_manual_max', '수동 녹화 자동 정지(분)', value=arg['record_manual_max'], col='3', desc=['정지를 잊어도 이 시간이 지나면 멈춥니다.']) }}
-      {{ macros.m_hr() }}
-      {{ macros.setting_input_text('record_path', '저장 경로', value=arg['record_path'], desc=['컨테이너 내부 경로. 하위에 카메라이름_id/날짜/시분초.mp4 로 저장됩니다.']) }}
-      {{ macros.setting_input_text('record_keep_days', '보관 기간(일)', value=arg['record_keep_days'], col='3', desc=['지난 녹화는 자동 삭제. 0이면 기간으로 삭제하지 않습니다.']) }}
-      {{ macros.setting_input_text('record_max_gb', '최대 용량(GB)', value=arg['record_max_gb'], col='3', desc=['전체 녹화가 이 용량을 넘으면 오래된 것부터 자동 삭제. 0이면 제한 없음.']) }}
-      {{ macros.setting_input_text('record_min_free_gb', '최소 디스크 여유(GB)', value=arg['record_min_free_gb'], col='3', desc=['디스크 여유 공간이 이보다 적으면 녹화를 멈춥니다.']) }}
-    </form>
-  </div>
 </div>
 
 <script type="text/javascript">
 var cameras = {{ arg['cameras_json'] | safe }};
-var AJAX = '/' + PACKAGE_NAME + '/ajax/' + MODULE_NAME + '/';
-var REASON = { manual: '수동', always: '상시', schedule: '예약', motion: '움직임' };
-var files = [], cur = -1, tick = 0;
+var files = [], cur = -1;
 
-function esc(s) { return $('<div>').text(s == null ? '' : String(s)).html(); }
 function lsGet(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
 function lsSet(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
-function gb(n) { return n >= 1073741824 ? (n / 1073741824).toFixed(1) + 'GB' : (n / 1048576).toFixed(1) + 'MB'; }
-function dur(s) {
-  var h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60);
-  return (h ? h + '시간 ' : '') + (h || m ? m + '분 ' : '') + s % 60 + '초';
-}
-function send(command, a1, a2, a3, cb) {
-  $.post(AJAX + 'command', { command: command, arg1: a1, arg2: a2, arg3: a3 }, function(ret) {
-    if (ret.ret !== 'success') { notify(esc(ret.msg), 'danger'); return; }
-    if (cb) cb(ret);
-  }, 'json').fail(function() { notify('요청 실패', 'danger'); });
-}
-
-// ---------------- 카메라별 녹화 방식 ----------------
-var modes = {{ arg['record_modes_json'] | safe }};
-var MODE_NAMES = [['off', '수동 녹화만'], ['always', '상시 녹화'], ['schedule', '시간대 예약 녹화'], ['motion', '움직임 감지 녹화']];
-var PRESETS = [['낮', '09:00', '18:00'], ['밤', '22:00', '07:00'], ['하루 종일', '00:00', '00:00']];
-var TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
-
-// 저장 형식 '09:00-18:00, 22:00-07:00' <-> [['09:00','18:00'], ...]. 끝 시각 24:00은 00:00으로 다룬다
-function parseRanges(text) {
-  return (text || '').split(',').map(function(x) { return x.replace(/\s+/g, ''); }).filter(Boolean).map(function(x) {
-    var p = x.split(/[-~]/).map(function(t) { t = t === '24:00' ? '00:00' : /^\d:/.test(t) ? '0' + t : t; return TIME_RE.test(t) ? t : ''; });
-    return [p[0] || '', p[1] || ''];
-  });
-}
-function mins(t) { return parseInt(t.slice(0, 2), 10) * 60 + parseInt(t.slice(3), 10); }
-function options(list, value) {
-  return list.map(function(x) { return '<option value="' + x[0] + '"' + (x[0] === value ? ' selected' : '') + '>' + x[1] + '</option>'; }).join('');
-}
-
-function renderModes() {
-  $('#cam_modes').html(cameras.map(function(c) {
-    var m = modes[c.id];
-    m.ranges = parseRanges(m.schedule);
-    if (!c.rtsp_sub) m.source = 'main';
-    return '<div class="cam-box" data-id="' + c.id + '"><div class="cam-head"><strong>' + esc(c.name) + '</strong>' +
-      '<select class="form-control form-control-sm cam-mode" title="녹화 방식">' + options(MODE_NAMES, m.mode) + '</select>' +
-      '<select class="form-control form-control-sm cam-source" title="녹화 화질">' +
-      options([['main', '고화질 (메인)']].concat(c.rtsp_sub ? [['sub', '저화질 (서브)']] : []), m.source) + '</select></div>' +
-      '<div class="cam-times"><div class="day-bar"></div><div class="day-scale"><span>0시</span><span>6시</span><span>12시</span><span>18시</span><span>24시</span></div>' +
-      '<div class="ranges"></div><div class="range-row"><button type="button" class="btn btn-sm btn-outline-primary btn-range-add"><i class="fa fa-plus"></i> 시간대 추가</button>' +
-      '<span class="small text-muted">바로 넣기:</span>' + PRESETS.map(function(p, i) {
-        return '<button type="button" class="btn btn-sm btn-outline-secondary btn-preset" data-i="' + i + '">' + p[0] + (i < 2 ? ' ' + p[1] + '~' + p[2] : '') + '</button>';
-      }).join('') + '</div><small class="cam-hint"></small></div></div>';
-  }).join('') || '<span class="text-muted small">등록된 카메라가 없습니다.</span>');
-  cameras.forEach(function(c) { renderRanges(c.id); });
-}
-
-function camBox(id) { return $('.cam-box').filter(function() { return $(this).attr('data-id') === id; }); }
-
-function renderRanges(id) {
-  camBox(id).find('.ranges').html(modes[id].ranges.map(function(r, i) {
-    return '<div class="range-row" data-i="' + i + '"><input type="time" class="form-control form-control-sm range-start" title="시작 시각" value="' + r[0] + '"> 부터 ' +
-      '<input type="time" class="form-control form-control-sm range-end" title="끝 시각" value="' + r[1] + '"> 까지' +
-      ' <button type="button" class="btn btn-sm btn-outline-danger btn-range-del" title="이 시간대 삭제"><i class="fa fa-trash"></i></button> <small class="range-note text-muted"></small></div>';
-  }).join(''));
-  updateCam(id);
-}
-
-function updateCam(id) {
-  var m = modes[id], $b = camBox(id), bar = '', missing = false;
-  function part(a, b) { bar += '<span style="left:' + a / 14.4 + '%; width:' + (b - a) / 14.4 + '%"></span>'; }
-  m.ranges.forEach(function(r, i) {
-    var note = '';
-    if (!r[0] || !r[1]) { missing = true; }
-    else {
-      var a = mins(r[0]), b = mins(r[1]);
-      if (a < b) part(a, b);
-      else if (a === b) { part(0, 1440); note = '하루 종일'; }
-      else { part(a, 1440); part(0, b); note = b ? '다음 날 ' + r[1] + '까지' : '자정까지'; }
-    }
-    $b.find('.range-row[data-i=' + i + '] .range-note').text(note);
-  });
-  if (m.mode === 'motion' && !m.ranges.length) part(0, 1440);
-  $b.find('.day-bar').html(bar);
-  $b.find('.cam-times').toggle(m.mode === 'schedule' || m.mode === 'motion');
-  var warn = missing ? '시작과 끝 시각을 모두 골라 주세요. 빈 시간대는 적용되지 않습니다.' :
-    m.mode === 'schedule' && !m.ranges.length ? '시간대를 추가해야 녹화됩니다.' : '';
-  $b.find('.cam-hint').attr('class', 'cam-hint ' + (warn ? 'text-danger' : 'text-muted'))
-    .text(warn || (m.mode === 'motion' ? (m.ranges.length ? '초록색 시간에만 움직임을 감지합니다.' : '하루 종일 감지합니다. 특정 시간에만 감지하려면 시간대를 추가하세요.') : '초록색 시간에 매일 녹화합니다.'));
-  var out = {};
-  cameras.forEach(function(c) {
-    var x = modes[c.id];
-    // 덜 채운 시간대도 '?'로 남긴다. 지워 버리면 움직임 감지가 '하루 종일'로 바뀌기 때문
-    out[c.id] = { mode: x.mode, source: x.source, schedule: x.ranges.map(function(r) { return (r[0] || '?') + '-' + (r[1] || '?'); }).join(', ') };
-  });
-  $('#record_modes').val(JSON.stringify(out));
-}
-
-function boxId(el) { return $(el).closest('.cam-box').attr('data-id'); }
-$('body').on('change', '.cam-mode', function() {
-  var id = boxId(this), m = modes[id];
-  m.mode = this.value;
-  if (m.mode === 'schedule' && !m.ranges.length) m.ranges.push(['09:00', '18:00']);
-  renderRanges(id);
-}).on('change', '.cam-source', function() {
-  var id = boxId(this); modes[id].source = this.value; updateCam(id);
-}).on('change input', '.range-start, .range-end', function() {
-  var id = boxId(this);
-  modes[id].ranges[$(this).closest('.range-row').data('i')][$(this).hasClass('range-start') ? 0 : 1] = this.value.slice(0, 5);
-  updateCam(id);
-}).on('click', '.btn-range-add', function() {
-  var id = boxId(this); modes[id].ranges.push(['', '']); renderRanges(id);
-  camBox(id).find('.range-start').last().focus();
-}).on('click', '.btn-range-del', function() {
-  var id = boxId(this); modes[id].ranges.splice($(this).closest('.range-row').data('i'), 1); renderRanges(id);
-}).on('click', '.btn-preset', function() {
-  var id = boxId(this), p = PRESETS[$(this).data('i')], r = [p[1], p[2]];
-  var list = modes[id].ranges.filter(function(x) { return x[0] || x[1]; });
-  if (r[0] === r[1]) list = [r];
-  else if (!list.some(function(x) { return x[0] === r[0] && x[1] === r[1]; })) list.push(r);
-  modes[id].ranges = list; renderRanges(id);
-});
-
-// ---------------- 상태 ----------------
-function loadStatus() {
-  if (document.hidden) return;
-  // 용량 계산은 파일이 많으면 무거우므로 가끔만
-  $.post(AJAX + 'command', { command: 'record_status', arg1: tick++ % 10 === 0 ? 'usage' : '' }, function(ret) {
-    var h = '<table class="table table-sm mb-2">';
-    (ret.list || []).forEach(function(s) {
-      var state = s.recording ? '<span class="rec-on">● 녹화 중</span> ' + REASON[s.reason] + ', ' + (s.kind === 'sub' ? '서브' : '메인') + ', ' + dur(s.uptime)
-        : s.standby ? '<span class="text-success">움직임 감시 중</span>' : s.starting ? '연결 중...' : s.error ? '<span class="text-danger">다시 시도 중: ' + esc(s.error) + '</span>' : '<span class="text-muted">' + (s.mode === 'off' ? '꺼짐 (수동 녹화만)' : '대기 (녹화 시간대 아님)') + '</span>';
-      if (s.motion_error) state += '<br><small class="text-danger">움직임 감지 연결 실패: ' + esc(s.motion_error) + '</small>';
-      h += '<tr><td>' + esc(s.name) + '</td><td>' + state + '</td><td class="text-right">' +
-        '<button class="btn btn-sm ' + (s.manual ? 'btn-danger' : 'btn-outline-danger') + ' btn-rec" data-id="' + s.id + '" data-on="' + (s.manual ? 1 : 0) + '">' +
-        (s.manual ? '<i class="fa fa-stop"></i> 수동 녹화 정지' : '<i class="fa fa-circle"></i> 수동 녹화') + '</button></td></tr>';
-    });
-    $('#r_status').html(h + '</table>');
-    if (ret.usage) {
-      $('#r_usage').html('녹화 용량 ' + gb(ret.usage.used) + ' / 디스크 여유 ' + gb(ret.usage.free) +
-        (ret.usage.low_disk ? ' <span class="text-danger">— 여유 공간이 부족해 녹화를 멈췄습니다.</span>' : ''));
-    }
-  }, 'json');
-}
-$('body').on('click', '.btn-rec', function() {
-  var on = $(this).data('on') == 1, id = $(this).data('id');
-  $(this).prop('disabled', true);
-  send(on ? 'record_stop' : 'record_start', id, null, null, function() {
-    setTimeout(loadStatus, 1000);
-    if (on) setTimeout(function() { if (curCam() == id) loadDates(); }, 5000);
-  });
-});
 
 // ---------------- 목록 / 재생 ----------------
 function curCam() { return $('#g_cam').val(); }
@@ -288,13 +100,13 @@ $('#g_cam').on('change', function() { lsSet('ff_onvif_rcam', curCam()); closeVid
 $('#g_date').on('change', function() { closeVideo(); loadFiles(); });
 $('#btn_refresh').on('click', loadDates);
 
+function onRecordSaved(id) { if (curCam() == id) loadDates(); }
+
 $(function() {
-  renderModes();
   $('#g_cam').html(cameras.map(function(c) { return '<option value="' + c.id + '">' + esc(c.name) + '</option>'; }).join(''));
   var saved = lsGet('ff_onvif_rcam');
   if (saved && cameras.some(function(c) { return c.id === saved; })) $('#g_cam').val(saved);
   loadDates();
-  loadStatus(); setInterval(loadStatus, 3000);
 });
 </script>
 {% endblock %}

@@ -1,0 +1,63 @@
+{# 녹화 재생/설정 탭이 같이 쓰는 녹화 상태 #}
+<style>
+  .onvif-section { border: 1px solid rgba(128,128,128,.3); border-radius: 6px; padding: 14px; margin-bottom: 18px; }
+  .rec-on { color: #e53935; font-weight: bold; }
+</style>
+
+  <!-- 상태 -->
+  <div class="onvif-section">
+    <h5>녹화 상태</h5>
+    <div id="r_status"></div>
+    <div id="r_usage" class="small text-muted"></div>
+  </div>
+
+<script type="text/javascript">
+var AJAX = '/' + PACKAGE_NAME + '/ajax/' + MODULE_NAME + '/';
+var REASON = { manual: '수동', always: '상시', schedule: '예약', motion: '움직임' };
+var tick = 0;
+
+function esc(s) { return $('<div>').text(s == null ? '' : String(s)).html(); }
+function gb(n) { return n >= 1073741824 ? (n / 1073741824).toFixed(1) + 'GB' : (n / 1048576).toFixed(1) + 'MB'; }
+function dur(s) {
+  var h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60);
+  return (h ? h + '시간 ' : '') + (h || m ? m + '분 ' : '') + s % 60 + '초';
+}
+function send(command, a1, a2, a3, cb) {
+  $.post(AJAX + 'command', { command: command, arg1: a1, arg2: a2, arg3: a3 }, function(ret) {
+    if (ret.ret !== 'success') { notify(esc(ret.msg), 'danger'); return; }
+    if (cb) cb(ret);
+  }, 'json').fail(function() { notify('요청 실패', 'danger'); });
+}
+
+// ---------------- 상태 ----------------
+function loadStatus() {
+  if (document.hidden) return;
+  // 용량 계산은 파일이 많으면 무거우므로 가끔만
+  $.post(AJAX + 'command', { command: 'record_status', arg1: tick++ % 10 === 0 ? 'usage' : '' }, function(ret) {
+    var h = '<table class="table table-sm mb-2">';
+    (ret.list || []).forEach(function(s) {
+      var state = s.recording ? '<span class="rec-on">● 녹화 중</span> ' + REASON[s.reason] + ', ' + (s.kind === 'sub' ? '서브' : '메인') + ', ' + dur(s.uptime)
+        : s.standby ? '<span class="text-success">움직임 감시 중</span>' : s.starting ? '연결 중...' : s.error ? '<span class="text-danger">다시 시도 중: ' + esc(s.error) + '</span>' : '<span class="text-muted">' + (s.mode === 'off' ? '꺼짐 (수동 녹화만)' : '대기 (녹화 시간대 아님)') + '</span>';
+      if (s.motion_error) state += '<br><small class="text-danger">움직임 감지 연결 실패: ' + esc(s.motion_error) + '</small>';
+      h += '<tr><td>' + esc(s.name) + '</td><td>' + state + '</td><td class="text-right">' +
+        '<button class="btn btn-sm ' + (s.manual ? 'btn-danger' : 'btn-outline-danger') + ' btn-rec" data-id="' + s.id + '" data-on="' + (s.manual ? 1 : 0) + '">' +
+        (s.manual ? '<i class="fa fa-stop"></i> 수동 녹화 정지' : '<i class="fa fa-circle"></i> 수동 녹화') + '</button></td></tr>';
+    });
+    $('#r_status').html(h + '</table>');
+    if (ret.usage) {
+      $('#r_usage').html('녹화 용량 ' + gb(ret.usage.used) + ' / 디스크 여유 ' + gb(ret.usage.free) +
+        (ret.usage.low_disk ? ' <span class="text-danger">— 여유 공간이 부족해 녹화를 멈췄습니다.</span>' : ''));
+    }
+  }, 'json');
+}
+$('body').on('click', '.btn-rec', function() {
+  var on = $(this).data('on') == 1, id = $(this).data('id');
+  $(this).prop('disabled', true);
+  send(on ? 'record_stop' : 'record_start', id, null, null, function() {
+    setTimeout(loadStatus, 1000);
+    if (on) setTimeout(function() { if (window.onRecordSaved) onRecordSaved(id); }, 5000);
+  });
+});
+
+$(function() { loadStatus(); setInterval(loadStatus, 3000); });
+</script>
