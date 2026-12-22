@@ -1,10 +1,13 @@
-"""카메라 녹화 (수동 / 상시 / 시간대 예약)
+"""카메라 녹화 (수동 / 상시 / 시간대 예약 / 움직임 감지)
 
 같은 스트림의 동시 접속을 거부하는 카메라가 있어, 녹화 중에는 녹화용 ffmpeg 1개만 카메라에 접속한다.
 이 ffmpeg가 녹화 파일과 함께 짧은 로컬 HLS를 만들고, 실시간 보기/스냅샷/캡처는 그 HLS를 나눠 쓴다.
 
 녹화 중에는 <저장 경로>/<카메라>/.rec/*.ts 로 쓰고(갑자기 꺼져도 안 깨짐), 파일이 끝나면
 <저장 경로>/<카메라>/<날짜>/<시분초>.mp4 로 옮겨 담는다(화질 변화 없음).
+
+움직임 감지 녹화는 감지 직전 장면도 담기 위해 .motion/ 에 짧은 조각을 계속 받아두고,
+감지 앞뒤 조각만 모아 <시분초>_m.mp4 로 만든다. 나머지 조각은 바로 지운다.
 """
 import datetime
 import os
@@ -19,15 +22,18 @@ from concurrent.futures import ThreadPoolExecutor
 
 from flask import Response, send_file
 
-from . import capture, ffutil, stream
+from . import capture, ffutil, motion, stream
 from .onvif_client import mask_url, rtsp_with_auth
 from .setup import P
 
 DEFAULT_PATH = os.path.join(capture._PATH_DATA, 'ff_onvif_record')
 LIVE_ROOT = os.path.join(capture._PATH_DATA, 'tmp', 'ff_onvif_rec')
 WORK_DIR = '.rec'
+MOTION_DIR = '.motion'
+MOTION_SEG_SEC = 5
+MOTION_KEEP_SEC = 20         # 감지 신호가 늦게 올 수 있어 조각을 이만큼 더 남겨둠
 DATE_RE = capture.DATE_RE
-FILE_RE = re.compile(r'^\d{6}(_\d+)?\.mp4$')
+FILE_RE = re.compile(r'^\d{6}(_m)?(_\d+)?\.mp4$')
 TS_RE = re.compile(r'^(\d{8})_(\d{6})\.ts$')
 CAM_DIR_RE = re.compile(r'_[0-9a-f]{8}$')
 RANGE_RE = re.compile(r'^([01]?\d|2[0-3]):([0-5]\d)[-~](?:([01]?\d|2[0-3]):([0-5]\d)|24:00)$')
@@ -94,16 +100,22 @@ def _reason(cam_id, now):
         return ''
     if mode == 'always':
         return 'always'
-    if mode == 'schedule' and in_ranges(parse_ranges(capture._get('record_schedule')), now.hour * 60 + now.minute):
+    ranges = parse_ranges(capture._get('record_schedule'))
+    inside = in_ranges(ranges, now.hour * 60 + now.minute)
+    if mode == 'schedule' and inside:
         return 'schedule'
+    # 시간대를 비워두면 하루 종일 (잘못 적은 경우는 제외)
+    if mode == 'motion' and (inside or not (capture._get('record_schedule') or '').strip()):
+        return 'motion'
     return ''
 
 
-def _config(cam):
+def _config(cam, reason):
     """바뀌면 녹화를 다시 시작해야 하는 값들"""
     kind = 'sub' if capture._get('record_source', 'main') == 'sub' and cam.get('rtsp_sub') else 'main'
     return {
         'kind': kind,
+        'motion': reason == 'motion',
         'url': rtsp_with_auth(cam.get(f'rtsp_{kind}'), cam.get('username'), cam.get('password')),
         'desc': cam.get(f'{kind}_desc') or '',
         'audio': str(capture._get('record_audio', 'True')) == 'True',
@@ -122,13 +134,16 @@ def _build_cmd(ffmpeg, conf, work, live):
     else:
         audio = ['-map', '0:a:0?', '-c:a', 'aac', '-ar', '16000', '-ac', '1', '-b:a', '48k']
     common = ['-map', '0:v:0', *audio, '-c:v', 'copy']
+    if conf['motion']:      # 시각이 이어지는 짧은 조각 (나중에 그대로 이어 붙임)
+        split = ['-segment_time', str(MOTION_SEG_SEC)]
+    else:
+        split = ['-segment_time', str(conf['minutes'] * 60), '-segment_atclocktime', '1', '-reset_timestamps', '1']
     return [ffmpeg, '-hide_banner', '-loglevel', 'warning', '-nostdin',
             '-rtsp_transport', conf['transport'], *ffutil.rtsp_timeout_args(10),
             # 카메라가 보내는 시각이 들쭉날쭉한 기종이 있어(재생이 끊기고 길이가 늘어남) 받은 시각을 기준으로 함
             '-use_wallclock_as_timestamps', '1', '-fflags', '+discardcorrupt', '-i', conf['url'],
             # 1) 녹화 파일: 정각 기준으로 나눔
-            *common, '-f', 'segment', '-segment_time', str(conf['minutes'] * 60), '-segment_atclocktime', '1',
-            '-segment_format', 'mpegts', '-reset_timestamps', '1', '-strftime', '1',
+            *common, '-f', 'segment', *split, '-segment_format', 'mpegts', '-strftime', '1',
             os.path.join(work, '%Y%m%d_%H%M%S.ts'),
             # 2) 실시간 보기/스냅샷이 나눠 쓰는 짧은 HLS
             *common, '-f', 'hls', '-hls_time', '1', '-hls_list_size', '5',
@@ -146,7 +161,7 @@ def _launch(cam, conf, reason):
         raise RuntimeError('ffmpeg가 설치되어 있지 않습니다.')
     key = f"{cam['id']}_{conf['kind']}"
     cam_dir = os.path.join(conf['root'], capture.cam_dirname(cam, conf['root']))
-    work = os.path.join(cam_dir, WORK_DIR)
+    work = os.path.join(cam_dir, MOTION_DIR if conf['motion'] else WORK_DIR)
     live = os.path.join(LIVE_ROOT, f'{key}_{int(time.time() * 1000)}')
     os.makedirs(work, exist_ok=True)
     os.makedirs(live, exist_ok=True)
@@ -159,7 +174,8 @@ def _launch(cam, conf, reason):
         proc = subprocess.Popen(_build_cmd(ffmpeg, conf, work, live), stdin=subprocess.DEVNULL,
                                 stdout=subprocess.DEVNULL, stderr=log_file)
     rec = {'proc': proc, 'conf': conf, 'key': key, 'work': work, 'live': live, 'log': log_path,
-           'started': time.time(), 'reason': reason, 'name': cam.get('name'), 'ready': False, 'watching': watching}
+           'started': time.time(), 'reason': reason, 'name': cam.get('name'), 'ready': False, 'watching': watching,
+           'clips': [], 'motion_done': time.time(), 'clip_end': 0}
     with _lock:
         _recs[cam['id']] = rec
     P.logger.info(f"[녹화] 시작: {cam.get('name')} ({conf['kind']}, {reason})")
@@ -179,7 +195,10 @@ def _terminate(cam_id, why):
             rec['proc'].kill()
             rec['proc'].wait(timeout=5)
     shutil.rmtree(rec['live'], ignore_errors=True)
-    _queue_finalize(rec['work'])
+    if rec['conf']['motion']:
+        _motion_tick(cam_id, rec, closing=True)
+    else:
+        _queue_finalize(rec['work'])
     P.logger.info(f"[녹화] 종료: {rec['name']} ({why})")
     return rec
 
@@ -246,6 +265,7 @@ def _tick(get_cameras):
     else:
         _low_disk = False
 
+    motion.sync([] if _low_disk else [cams[i] for i, r in wanted.items() if r == 'motion'])
     for cam_id, rec in list(_recs.items()):
         reason = '' if _low_disk else wanted.get(cam_id, '')
         if not reason:
@@ -254,7 +274,7 @@ def _tick(get_cameras):
             if cam and stream.active(old['key']):
                 conf = old['conf']
                 _resume_live(old['key'], conf['url'], conf['desc'])
-        elif _config(cams[cam_id]) != rec['conf']:
+        elif _config(cams[cam_id], reason) != rec['conf']:
             _terminate(cam_id, '설정 변경')
         else:
             rec['reason'] = reason
@@ -262,6 +282,8 @@ def _tick(get_cameras):
             if error:
                 _terminate(cam_id, '오류')
                 _failed(cam_id, f"{rec['name']}: {error}")
+            elif rec['conf']['motion']:
+                _motion_tick(cam_id, rec)
 
     for cam_id in list(_fails):
         if cam_id not in wanted:
@@ -272,7 +294,7 @@ def _tick(get_cameras):
         if cam_id in _recs or _fails.get(cam_id, {}).get('next', 0) > time.time():
             continue
         try:
-            _launch(cams[cam_id], _config(cams[cam_id]), reason)
+            _launch(cams[cam_id], _config(cams[cam_id], reason), reason)
         except Exception as e:
             _failed(cam_id, f"{cams[cam_id].get('name')}: {e}")
 
@@ -292,6 +314,7 @@ def _supervisor(get_cameras):
         _wake.clear()
     for cam_id in list(_recs):
         _terminate(cam_id, '플러그인 종료')
+    motion.sync([])
 
 
 def _kill_leftovers():
@@ -325,6 +348,97 @@ def shutdown():
         _thread.join(timeout=20)
 
 
+# ---------------------------------------------------------------- 움직임 감지 조각 모으기
+def _seg_time(name):
+    return datetime.datetime.strptime(name[:15], '%Y%m%d_%H%M%S').timestamp()
+
+
+def _segs(directory):
+    try:
+        return sorted(n for n in os.listdir(directory) if TS_RE.match(n))
+    except OSError:
+        return []
+
+
+def _motion_tick(cam_id, rec, closing=False):
+    now = time.time()
+    pre, post = _num('record_motion_pre', 5), _num('record_motion_post', 10)
+    on, since, last = motion.state(cam_id)
+    clips = rec['clips']
+
+    def open_clip(start):
+        name = datetime.datetime.now().strftime('clip_%Y%m%d_%H%M%S_%f')
+        clips.append({'start': start, 'end': None, 'dir': os.path.join(rec['work'], name)})
+
+    if not (clips and clips[-1]['end'] is None) and (on or last > rec['motion_done']) and not closing:
+        open_clip(max(since - pre, rec['clip_end']))
+        P.logger.info(f"[움직임] 감지: {rec['name']}")
+    if clips and clips[-1]['end'] is None:
+        cur = clips[-1]
+        if closing:
+            cur['end'] = now
+        elif not on and now > last + post:
+            cur['end'] = rec['clip_end'] = last + post
+            rec['motion_done'] = last
+        elif now - cur['start'] > rec['conf']['minutes'] * 60:
+            cur['end'] = rec['clip_end'] = now
+            open_clip(now)
+
+    # 다 쓴 조각을 해당하는 녹화로 옮기고, 필요 없는 조각은 지운다
+    names = _segs(rec['work'])
+    for name in names if closing else names[:-1]:
+        path = os.path.join(rec['work'], name)
+        start = _seg_time(name)
+        end = os.path.getmtime(path)         # 마지막으로 쓴 시각 = 조각의 끝
+        clip = next((c for c in clips if end > c['start'] and (c['end'] is None or start < c['end'])), None)
+        if clip:
+            os.makedirs(clip['dir'], exist_ok=True)
+            os.replace(path, os.path.join(clip['dir'], name))
+        elif closing or end < now - pre - MOTION_KEEP_SEC:
+            os.remove(path)
+    newest = _seg_time(names[-1]) if names else 0
+    for clip in [c for c in clips if c['end'] is not None and (closing or newest >= c['end'])]:
+        clips.remove(clip)
+        _queue_clip(clip['dir'])
+
+
+def _queue_clip(directory):
+    with _lock:
+        if directory in _finalizing or not os.path.isdir(directory):
+            return
+        _finalizing.add(directory)
+    _pool.submit(_build_clip, directory)
+
+
+def _build_clip(directory):
+    try:
+        names = [n for n in _segs(directory) if os.path.getsize(os.path.join(directory, n))]
+        if names:
+            ended = os.path.getmtime(os.path.join(directory, names[-1]))
+            _to_mp4('concat:' + '|'.join(names), directory, os.path.dirname(os.path.dirname(directory)), names[0], ended, '_m')
+        shutil.rmtree(directory, ignore_errors=True)
+    except Exception as e:
+        P.logger.error(f'[움직임] mp4 변환 실패, 원본을 남겨둡니다: {directory} {e}')
+        try:
+            os.replace(directory, os.path.join(os.path.dirname(directory), 'failed_' + os.path.basename(directory)))
+        except OSError:
+            pass
+    finally:
+        with _lock:
+            _finalizing.discard(directory)
+
+
+def _scan_motion(work, rec):
+    """비정상 종료로 남은 움직임 녹화를 마무리"""
+    mine = {c['dir'] for c in rec['clips']} if rec else set()
+    for name in os.listdir(work):
+        path = os.path.join(work, name)
+        if name.startswith('clip_') and path not in mine:
+            _queue_clip(path)
+        elif not rec and TS_RE.match(name):
+            os.remove(path)
+
+
 # ---------------------------------------------------------------- 끝난 파일을 mp4로
 def _queue_finalize(work, skip_newest=False):
     try:
@@ -345,44 +459,53 @@ def _scan_finished():
     if not os.path.isdir(root):
         return
     with _lock:
-        active = {r['work'] for r in _recs.values()}
+        active = {r['work']: r for r in _recs.values()}
     for d in os.listdir(root):
         work = os.path.join(root, d, WORK_DIR)
         if CAM_DIR_RE.search(d) and os.path.isdir(work):
             _queue_finalize(work, skip_newest=work in active)
+        work = os.path.join(root, d, MOTION_DIR)
+        if CAM_DIR_RE.search(d) and os.path.isdir(work):
+            _scan_motion(work, active.get(work))
 
 
-def _finalize(path):
-    tmp = path[:-3] + '.part'
+def _to_mp4(source, cwd, cam_dir, first_name, ended, suffix=''):
+    """TS를 화질 변화 없이 <cam_dir>/<날짜>/<시분초><suffix>.mp4 로. first_name(조각 이름)이 시작 시각"""
+    day, hms = TS_RE.match(first_name).groups()
+    tmp = os.path.join(cwd, first_name[:-3] + '.part')
     try:
-        if os.path.getsize(path) == 0:
-            os.remove(path)
-            return
-        ended = os.path.getmtime(path)
-        day, hms = TS_RE.match(os.path.basename(path)).groups()
         cmd = [ffutil.ffmpeg_bin(), '-hide_banner', '-loglevel', 'error', '-nostdin', '-y',
-               '-fflags', '+genpts', '-i', path, '-map', '0:v:0', '-map', '0:a:0?', '-c', 'copy']
-        if ffutil.video_codec(path) == 'hevc':
+               '-fflags', '+genpts', '-i', source, '-map', '0:v:0', '-map', '0:a:0?', '-c', 'copy']
+        if ffutil.video_codec(os.path.join(cwd, first_name)) == 'hevc':
             cmd += ['-tag:v', 'hvc1']        # 이 태그가 있어야 사파리 등에서 H.265 재생 가능
         cmd += ['-movflags', '+faststart', '-f', 'mp4', tmp]
-        r = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=1800)
+        r = subprocess.run(cmd, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.PIPE, timeout=1800)
         if r.returncode != 0 or os.path.getsize(tmp) == 0:
             raise RuntimeError(r.stderr.decode('utf-8', 'ignore')[-300:] or f'exit {r.returncode}')
-        day_dir = os.path.join(os.path.dirname(os.path.dirname(path)), f'{day[:4]}-{day[4:6]}-{day[6:]}')
+        day_dir = os.path.join(cam_dir, f'{day[:4]}-{day[4:6]}-{day[6:]}')
         os.makedirs(day_dir, exist_ok=True)
-        dest, n = os.path.join(day_dir, f'{hms}.mp4'), 1
+        dest, n = os.path.join(day_dir, f'{hms}{suffix}.mp4'), 1
         while os.path.exists(dest):
-            dest = os.path.join(day_dir, f'{hms}_{n}.mp4')
+            dest = os.path.join(day_dir, f'{hms}{suffix}_{n}.mp4')
             n += 1
         os.utime(tmp, (ended, ended))        # 수정 시각 = 녹화 끝 시각 (목록에서 길이 계산에 사용)
         os.replace(tmp, dest)
-        os.remove(path)
         P.logger.info(f'[녹화] 저장: {dest}')
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+
+def _finalize(path):
+    try:
+        if os.path.getsize(path):
+            work = os.path.dirname(path)
+            _to_mp4(path, work, os.path.dirname(work), os.path.basename(path), os.path.getmtime(path))
+        os.remove(path)
     except Exception as e:
         P.logger.error(f'[녹화] mp4 변환 실패, 원본을 남겨둡니다: {path} {e}')
         try:
-            if os.path.exists(tmp):
-                os.remove(tmp)
             if os.path.exists(path):
                 os.replace(path, path + '.failed')
         except OSError:
@@ -471,8 +594,10 @@ def status(cams):
     for c in cams:
         rec = _recs.get(c['id'])
         fail = _fails.get(c['id'])
-        out.append({'id': c['id'], 'name': c.get('name'),
-                    'recording': bool(_alive(rec) and rec['ready']), 'starting': bool(_alive(rec) and not rec['ready']),
+        ready = bool(_alive(rec) and rec['ready'])
+        standby = ready and rec['conf']['motion'] and not rec['clips']      # 움직임을 기다리는 중
+        out.append({'id': c['id'], 'name': c.get('name'), 'standby': standby, 'motion_error': motion.error(c['id']),
+                    'recording': ready and not standby, 'starting': bool(_alive(rec) and not rec['ready']),
                     'manual': _manual.get(c['id'], 0) > time.time(),
                     'reason': rec['reason'] if rec else '', 'kind': rec['conf']['kind'] if rec else '',
                     'uptime': int(time.time() - rec['started']) if rec else 0,
@@ -511,7 +636,7 @@ def list_files(cam, date):
     for f in sorted((f for f in os.listdir(d) if FILE_RE.match(f)), reverse=True):
         st = os.stat(os.path.join(d, f))
         start = datetime.datetime.strptime(date + f[:6], '%Y-%m-%d%H%M%S').timestamp()
-        out.append({'name': f, 'time': f'{f[0:2]}:{f[2:4]}:{f[4:6]}', 'size': st.st_size,
+        out.append({'name': f, 'time': f'{f[0:2]}:{f[2:4]}:{f[4:6]}', 'size': st.st_size, 'motion': '_m' in f,
                     'duration': max(0, int(st.st_mtime - start))})
     return out
 

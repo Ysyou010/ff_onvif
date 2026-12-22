@@ -23,6 +23,9 @@ NS_DEVICE = "http://www.onvif.org/ver10/device/wsdl"
 NS_MEDIA = "http://www.onvif.org/ver10/media/wsdl"
 NS_MEDIA2 = "http://www.onvif.org/ver20/media/wsdl"
 NS_PTZ = "http://www.onvif.org/ver20/ptz/wsdl"
+NS_EVENTS = "http://www.onvif.org/ver10/events/wsdl"
+NS_WSA = "http://www.w3.org/2005/08/addressing"
+NS_WSNT = "http://docs.oasis-open.org/wsn/b-2"
 NS_SCHEMA = "http://www.onvif.org/ver10/schema"
 
 SOAP_TIMEOUT = 8
@@ -220,7 +223,7 @@ class OnvifCamera:
         created = (datetime.datetime.utcnow() + self.time_offset).strftime('%Y-%m-%dT%H:%M:%S.000Z')
         digest = base64.b64encode(hashlib.sha1(nonce + created.encode() + self.password.encode()).digest()).decode()
         return (
-            '<s:Header><wsse:Security s:mustUnderstand="1" '
+            '<wsse:Security s:mustUnderstand="1" '
             'xmlns:wsse="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd" '
             'xmlns:wsu="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd">'
             '<wsse:UsernameToken>'
@@ -230,23 +233,24 @@ class OnvifCamera:
             '<wsse:Nonce EncodingType="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-soap-message-security-1.0#Base64Binary">'
             f'{base64.b64encode(nonce).decode()}</wsse:Nonce>'
             f'<wsu:Created>{created}</wsu:Created>'
-            '</wsse:UsernameToken></wsse:Security></s:Header>'
+            '</wsse:UsernameToken></wsse:Security>'
         )
 
-    def _call(self, url, body, auth=True):
+    def _call(self, url, body, auth=True, header='', timeout=SOAP_TIMEOUT):
+        header += self._security_header() if auth else ''
         envelope = (
             '<?xml version="1.0" encoding="UTF-8"?>'
             '<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" '
             f'xmlns:tds="{NS_DEVICE}" xmlns:trt="{NS_MEDIA}" xmlns:tr2="{NS_MEDIA2}" '
             f'xmlns:tptz="{NS_PTZ}" xmlns:tt="{NS_SCHEMA}">'
-            f'{self._security_header() if auth else ""}'
+            f'{"<s:Header>" + header + "</s:Header>" if header else ""}'
             f'<s:Body>{body}</s:Body></s:Envelope>'
         )
         headers = {'Content-Type': 'application/soap+xml; charset=utf-8'}
 
         def post(http_auth):
             return self.session.post(url, data=envelope.encode('utf-8'), headers=headers,
-                                     timeout=SOAP_TIMEOUT, auth=http_auth)
+                                     timeout=timeout, auth=http_auth)
 
         try:
             r = post(self.http_auth)
@@ -572,6 +576,63 @@ class OnvifCamera:
 
     def ptz_goto_home(self, info):
         self._ptz(info, 'GotoHomePosition')
+
+    # --- 이벤트 (PullPoint) ---
+    def _events_url(self):
+        url = self._resolve_services().get(NS_EVENTS)
+        if not url:
+            body = self._call(self.device_url, '<tds:GetCapabilities><tds:Category>All</tds:Category></tds:GetCapabilities>')
+            url = _text(body, 'Events', 'XAddr')
+            if not url:
+                raise OnvifError('이 카메라는 ONVIF 이벤트(움직임 감지)를 지원하지 않습니다.')
+            url = self._services[NS_EVENTS] = self._fix_host(url)
+        return url
+
+    @staticmethod
+    def _wsa_header(url, action, params=''):
+        return (f'<wsa:Action xmlns:wsa="{NS_WSA}">{action}</wsa:Action>'
+                f'<wsa:To xmlns:wsa="{NS_WSA}">{_xml_escape(url)}</wsa:To>{params}')
+
+    def create_pull_point(self, seconds):
+        url = self._events_url()
+        body = self._call(url, f'<tev:CreatePullPointSubscription xmlns:tev="{NS_EVENTS}"><tev:InitialTerminationTime>'
+                               f'PT{int(seconds)}S</tev:InitialTerminationTime></tev:CreatePullPointSubscription>',
+                          header=self._wsa_header(url, f'{NS_EVENTS}/EventPortType/CreatePullPointSubscriptionRequest'))
+        # 구독을 구분하는 값을 헤더로 돌려줘야 하는 카메라가 있음
+        ref = _find(body, 'ReferenceParameters')
+        params = ''.join(ET.tostring(e, encoding='unicode') for e in ref) if ref is not None else ''
+        try:
+            fmt = '%Y-%m-%dT%H:%M:%S'
+            granted = (datetime.datetime.strptime(_text(body, 'TerminationTime')[:19], fmt)
+                       - datetime.datetime.strptime(_text(body, 'CurrentTime')[:19], fmt)).total_seconds()
+        except ValueError:
+            granted = 60
+        address = _text(body, 'SubscriptionReference', 'Address')
+        return {'url': self._fix_host(address) if address else url, 'address': address or url, 'params': params,
+                'seconds': min(seconds, granted) if granted > 0 else 60}
+
+    def pull_events(self, sub, wait):
+        """[(이벤트 이름, 발생 위치/규칙, 참/거짓)]. 새 이벤트가 없으면 wait초까지 기다림"""
+        body = self._call(sub['url'], f'<tev:PullMessages xmlns:tev="{NS_EVENTS}"><tev:Timeout>PT{int(wait)}S</tev:Timeout>'
+                                      '<tev:MessageLimit>50</tev:MessageLimit></tev:PullMessages>', timeout=wait + 15,
+                          header=self._wsa_header(sub['address'], f'{NS_EVENTS}/PullPointSubscription/PullMessagesRequest', sub['params']))
+        out = []
+        for msg in _findall(body, 'NotificationMessage'):
+            def items(name):
+                e = _find(msg, name)
+                return [(i.get('Name', ''), i.get('Value', '')) for i in _findall(e, 'SimpleItem')] if e is not None else []
+            values = [v.lower() for _, v in items('Data') if v.lower() in ('true', 'false', '1', '0')]
+            if values:
+                out.append((_text(msg, 'Topic'), str(sorted(items('Source'))), any(v in ('true', '1') for v in values)))
+        return out
+
+    def unsubscribe(self, sub):
+        try:
+            self._call(sub['url'], f'<wsnt:Unsubscribe xmlns:wsnt="{NS_WSNT}"/>', timeout=3,
+                       header=self._wsa_header(sub['address'], 'http://docs.oasis-open.org/wsn/bw-2/SubscriptionManager/UnsubscribeRequest',
+                                               sub['params']))
+        except OnvifError:
+            pass
 
     def _fix_rtsp_host(self, url):
         u = urlsplit(url)

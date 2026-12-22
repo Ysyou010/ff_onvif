@@ -243,7 +243,7 @@ function renderRec() {
   if (!s) return;
   $('#btn_record').toggleClass('btn-danger', s.recording || s.starting).toggleClass('btn-outline-danger', !(s.recording || s.starting))
     .attr('title', s.error || '수동 녹화 시작/정지');
-  $('#btn_record span').text(s.manual ? '녹화 정지' : s.recording ? '녹화 중 (예약)' : '녹화');
+  $('#btn_record span').text(s.manual ? '녹화 정지' : s.recording ? '자동 녹화 중' : '녹화');
 }
 
 function loadRec() {
@@ -257,7 +257,7 @@ function loadRec() {
 $('#btn_record').on('click', function() {
   if (!player.cam) return;
   var s = recState[player.cam.id] || {};
-  if (s.recording && !s.manual) { notify('상시/예약 녹화 중입니다. 녹화 메뉴에서 설정을 바꾸세요.', 'info'); return; }
+  if (s.recording && !s.manual && s.reason !== 'motion') { notify('상시/예약 녹화 중입니다. 녹화 메뉴에서 설정을 바꾸세요.', 'info'); return; }
   $.post(AJAX + 'command', { command: s.manual ? 'record_stop' : 'record_start', arg1: player.cam.id }, function(ret) {
     if (ret.ret !== 'success') { notify(esc(ret.msg), 'danger'); return; }
     notify(s.manual ? '녹화를 정지했습니다.' : '녹화를 시작합니다. 화면이 잠시 끊길 수 있습니다.', 'success');

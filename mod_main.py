@@ -48,6 +48,8 @@ class ModuleMain(PluginModuleBase):
             'record_mode': 'off',
             'record_schedule': '',
             'record_cameras': 'all',
+            'record_motion_pre': '5',
+            'record_motion_post': '10',
             'record_source': 'main',
             'record_audio': 'True',
             'record_segment_min': '10',

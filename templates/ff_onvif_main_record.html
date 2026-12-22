@@ -41,8 +41,10 @@
       <button class="btn btn-sm btn-outline-primary" id="globalSettingSaveBtn"><i class="fa fa-save"></i> 설정 저장</button>
     </div>
     <form id="setting" name="setting">
-      {{ macros.setting_select('record_mode', '자동 녹화', [['off', '사용 안 함 (수동 녹화만)'], ['always', '상시 녹화'], ['schedule', '시간대 예약 녹화']], col='4', value=arg['record_mode']) }}
-      {{ macros.setting_input_text('record_schedule', '예약 시간대', value=arg['record_schedule'], placeholder='09:00-18:00, 22:00-07:00', desc=['자동 녹화가 "시간대 예약 녹화"일 때 매일 이 시간대에 녹화합니다. 쉼표로 여러 개를 쓸 수 있고, 자정을 넘겨도 됩니다.']) }}
+      {{ macros.setting_select('record_mode', '자동 녹화', [['off', '사용 안 함 (수동 녹화만)'], ['always', '상시 녹화'], ['schedule', '시간대 예약 녹화'], ['motion', '움직임 감지 녹화']], col='4', value=arg['record_mode']) }}
+      {{ macros.setting_input_text('record_schedule', '예약 시간대', value=arg['record_schedule'], placeholder='09:00-18:00, 22:00-07:00', desc=['자동 녹화가 "시간대 예약 녹화"일 때 매일 이 시간대에 녹화합니다. 쉼표로 여러 개를 쓸 수 있고, 자정을 넘겨도 됩니다.', '"움직임 감지 녹화"일 때는 이 시간대에만 감지합니다. 비워두면 하루 종일 감지합니다.']) }}
+      {{ macros.setting_input_text('record_motion_pre', '감지 전 녹화(초)', value=arg['record_motion_pre'], col='3', desc=['움직임이 감지되기 이만큼 전부터 저장합니다.']) }}
+      {{ macros.setting_input_text('record_motion_post', '감지 후 녹화(초)', value=arg['record_motion_post'], col='3', desc=['움직임이 끝난 뒤 이만큼 더 저장합니다. 그 안에 다시 움직이면 한 파일로 이어집니다.']) }}
       <input type="hidden" id="record_cameras" name="record_cameras" value="{{ arg['record_cameras'] }}">
       {{ macros.setting_select('record_source', '녹화 화질', [['main', '메인 스트림 (고화질)'], ['sub', '서브 스트림 (저화질, 용량 작음)']], col='4', value=arg['record_source']) }}
       {{ macros.setting_checkbox('record_audio', '소리도 녹음', value=arg['record_audio']) }}
@@ -65,7 +67,7 @@
 <script type="text/javascript">
 var cameras = {{ arg['cameras_json'] | safe }};
 var AJAX = '/' + PACKAGE_NAME + '/ajax/' + MODULE_NAME + '/';
-var REASON = { manual: '수동', always: '상시', schedule: '예약' };
+var REASON = { manual: '수동', always: '상시', schedule: '예약', motion: '움직임' };
 var files = [], cur = -1, tick = 0;
 
 function esc(s) { return $('<div>').text(s == null ? '' : String(s)).html(); }
@@ -106,7 +108,8 @@ function loadStatus() {
     var h = '<table class="table table-sm mb-2">';
     (ret.list || []).forEach(function(s) {
       var state = s.recording ? '<span class="rec-on">● 녹화 중</span> ' + REASON[s.reason] + ', ' + (s.kind === 'sub' ? '서브' : '메인') + ', ' + dur(s.uptime)
-        : s.starting ? '연결 중...' : s.error ? '<span class="text-danger">다시 시도 중: ' + esc(s.error) + '</span>' : '<span class="text-muted">대기</span>';
+        : s.standby ? '<span class="text-success">움직임 감시 중</span>' : s.starting ? '연결 중...' : s.error ? '<span class="text-danger">다시 시도 중: ' + esc(s.error) + '</span>' : '<span class="text-muted">대기</span>';
+      if (s.motion_error) state += '<br><small class="text-danger">움직임 감지 연결 실패: ' + esc(s.motion_error) + '</small>';
       h += '<tr><td>' + esc(s.name) + '</td><td>' + state + '</td><td class="text-right">' +
         '<button class="btn btn-sm ' + (s.manual ? 'btn-danger' : 'btn-outline-danger') + ' btn-rec" data-id="' + s.id + '" data-on="' + (s.manual ? 1 : 0) + '">' +
         (s.manual ? '<i class="fa fa-stop"></i> 수동 녹화 정지' : '<i class="fa fa-circle"></i> 수동 녹화') + '</button></td></tr>';
@@ -158,7 +161,7 @@ function loadFiles() {
     cur = files.findIndex(function(f) { return f.name === playing; });
     $('#g_info').text(files.length + '개, ' + gb(files.reduce(function(a, f) { return a + f.size; }, 0)) + ' (녹화 중인 파일은 끝난 뒤 목록에 나타납니다)');
     $('#g_list').html(files.map(function(f, i) {
-      return '<tr class="rec-row' + (i === cur ? ' active' : '') + '" data-i="' + i + '"><td><i class="fa fa-play"></i> ' + f.time + '</td><td>' + dur(f.duration) + '</td><td>' + gb(f.size) + '</td><td class="text-right">' +
+      return '<tr class="rec-row' + (i === cur ? ' active' : '') + '" data-i="' + i + '"><td><i class="fa fa-play"></i> ' + f.time + (f.motion ? ' <span class="badge badge-info">움직임</span>' : '') + '</td><td>' + dur(f.duration) + '</td><td>' + gb(f.size) + '</td><td class="text-right">' +
         '<a class="btn btn-sm btn-outline-primary btn-down" href="' + url(f, true) + '"><i class="fa fa-download"></i></a> ' +
         '<button class="btn btn-sm btn-outline-danger btn-del"><i class="fa fa-trash"></i></button></td></tr>';
     }).join(''));
