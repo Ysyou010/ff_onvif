@@ -45,6 +45,7 @@ class ModuleMain(PluginModuleBase):
             'capture_source': 'main',
             'capture_path': capture.DEFAULT_PATH,
             'capture_keep_days': '30',
+            'record_modes': '',         # 카메라별 설정 JSON. 비어 있으면 아래 예전 공통 설정 3개를 이어받음
             'record_mode': 'off',
             'record_schedule': '',
             'record_cameras': 'all',
@@ -106,6 +107,9 @@ class ModuleMain(PluginModuleBase):
             arg.pop('cameras', None)
             cams = [self.public_camera(c) for c in self.get_cameras()]
             arg['cameras_json'] = json.dumps(cams, ensure_ascii=False).replace('<', '\\u003c')
+            if sub == 'record':
+                conf = record.cam_settings([c['id'] for c in cams])
+                arg['record_modes_json'] = json.dumps(conf, ensure_ascii=False).replace('<', '\\u003c')
             if sub == 'setting':
                 use_apikey = F.SystemModelSetting.get_bool('use_apikey')
                 arg['apikey'] = F.SystemModelSetting.get('apikey') if use_apikey else ''

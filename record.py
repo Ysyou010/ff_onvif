@@ -10,6 +10,7 @@
 감지 앞뒤 조각만 모아 <시분초>_m.mp4 로 만든다. 나머지 조각은 바로 지운다.
 """
 import datetime
+import json
 import os
 import re
 import shutil
@@ -28,6 +29,7 @@ from .setup import P
 
 DEFAULT_PATH = os.path.join(capture._PATH_DATA, 'ff_onvif_record')
 LIVE_ROOT = os.path.join(capture._PATH_DATA, 'tmp', 'ff_onvif_rec')
+MODES = ('off', 'always', 'schedule', 'motion')
 WORK_DIR = '.rec'
 MOTION_DIR = '.motion'
 MOTION_SEG_SEC = 5
@@ -86,26 +88,39 @@ def in_ranges(ranges, minute):
     return any(s <= minute < e if s < e else (minute >= s or minute < e) for s, e in ranges)
 
 
-def _selected(cam_id):
-    sel = [x for x in (capture._get('record_cameras') or '').split(',') if x]
-    return 'all' in sel or cam_id in sel
+def cam_settings(cam_ids):
+    """카메라별 자동 녹화 설정 {cam_id: {'mode': off|always|schedule|motion, 'schedule': '시간대'}}"""
+    saved = None
+    try:
+        saved = json.loads(capture._get('record_modes') or 'null')
+    except ValueError:
+        P.logger.error('[녹화] 카메라별 설정을 읽을 수 없습니다. 녹화 메뉴에서 다시 저장하세요.')
+        saved = {}
+    if not isinstance(saved, dict):
+        # 카메라별 설정을 저장하기 전: 예전의 공통 설정(방식 1개 + 선택한 카메라)을 이어받음
+        sel = [x for x in (capture._get('record_cameras') or '').split(',') if x]
+        old = {'mode': capture._get('record_mode', 'off'), 'schedule': capture._get('record_schedule')}
+        saved = {i: old for i in cam_ids if 'all' in sel or i in sel}
+    out = {}
+    for i in cam_ids:
+        v = saved.get(i) if isinstance(saved.get(i), dict) else {}
+        mode = v.get('mode')
+        out[i] = {'mode': mode if mode in MODES else 'off', 'schedule': str(v.get('schedule') or '').strip()}
+    return out
 
 
-def _reason(cam_id, now):
+def _reason(cam_id, conf, now):
     """지금 녹화해야 하는 이유. 아니면 ''"""
     if _manual.get(cam_id, 0) > time.time():
         return 'manual'
-    mode = capture._get('record_mode', 'off')
-    if not _selected(cam_id):
-        return ''
+    mode, schedule = conf['mode'], conf['schedule']
     if mode == 'always':
         return 'always'
-    ranges = parse_ranges(capture._get('record_schedule'))
-    inside = in_ranges(ranges, now.hour * 60 + now.minute)
+    inside = in_ranges(parse_ranges(schedule), now.hour * 60 + now.minute)
     if mode == 'schedule' and inside:
         return 'schedule'
     # 시간대를 비워두면 하루 종일 (잘못 적은 경우는 제외)
-    if mode == 'motion' and (inside or not (capture._get('record_schedule') or '').strip()):
+    if mode == 'motion' and (inside or not schedule):
         return 'motion'
     return ''
 
@@ -254,7 +269,7 @@ def _tick(get_cameras):
     for cam_id in [k for k, until in list(_manual.items()) if until <= time.time()]:
         _manual.pop(cam_id, None)
 
-    wanted = {i: r for i, r in ((i, _reason(i, now)) for i in cams) if r}
+    wanted = {i: r for i, r in ((i, _reason(i, conf, now)) for i, conf in cam_settings(cams).items()) if r}
     if wanted:
         root = record_root()
         os.makedirs(root, exist_ok=True)
@@ -591,12 +606,13 @@ def live_source(cam_id, kind, timeout=12):
 
 def status(cams):
     out = []
+    settings = cam_settings([c['id'] for c in cams])
     for c in cams:
         rec = _recs.get(c['id'])
         fail = _fails.get(c['id'])
         ready = bool(_alive(rec) and rec['ready'])
         standby = ready and rec['conf']['motion'] and not rec['clips']      # 움직임을 기다리는 중
-        out.append({'id': c['id'], 'name': c.get('name'), 'standby': standby, 'motion_error': motion.error(c['id']),
+        out.append({'id': c['id'], 'name': c.get('name'), 'mode': settings[c['id']]['mode'], 'standby': standby, 'motion_error': motion.error(c['id']),
                     'recording': ready and not standby, 'starting': bool(_alive(rec) and not rec['ready']),
                     'manual': _manual.get(c['id'], 0) > time.time(),
                     'reason': rec['reason'] if rec else '', 'kind': rec['conf']['kind'] if rec else '',

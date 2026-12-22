@@ -2,7 +2,7 @@
 {% block content %}
 <style>
   .onvif-section { border: 1px solid rgba(128,128,128,.3); border-radius: 6px; padding: 14px; margin-bottom: 18px; }
-  #rec_cams label { margin-right: 14px; font-weight: normal; }
+  #cam_modes td { vertical-align: top; }
   #rec_video { width: 100%; max-height: 70vh; background: #000; display: block; }
   .rec-row { cursor: pointer; }
   .rec-row.active { background: rgba(0,123,255,.18); }
@@ -40,12 +40,14 @@
       <h5 class="mb-0">녹화 설정</h5>
       <button class="btn btn-sm btn-outline-primary" id="globalSettingSaveBtn"><i class="fa fa-save"></i> 설정 저장</button>
     </div>
+    <strong>카메라별 녹화 방식</strong>
+    <table class="table table-sm mb-1"><thead><tr><th style="width:25%">카메라</th><th style="width:30%">방식</th><th>시간대</th></tr></thead><tbody id="cam_modes"></tbody></table>
+    <div class="small text-muted mb-3">수동 녹화 버튼은 어떤 방식을 골라도 쓸 수 있습니다. 시간대는 쉼표로 여러 개를 쓸 수 있고 자정을 넘겨도 됩니다. 바꾼 뒤 "설정 저장"을 누르세요.</div>
+    <strong>공통 설정</strong>
     <form id="setting" name="setting">
-      {{ macros.setting_select('record_mode', '자동 녹화', [['off', '사용 안 함 (수동 녹화만)'], ['always', '상시 녹화'], ['schedule', '시간대 예약 녹화'], ['motion', '움직임 감지 녹화']], col='4', value=arg['record_mode']) }}
-      {{ macros.setting_input_text('record_schedule', '예약 시간대', value=arg['record_schedule'], placeholder='09:00-18:00, 22:00-07:00', desc=['자동 녹화가 "시간대 예약 녹화"일 때 매일 이 시간대에 녹화합니다. 쉼표로 여러 개를 쓸 수 있고, 자정을 넘겨도 됩니다.', '"움직임 감지 녹화"일 때는 이 시간대에만 감지합니다. 비워두면 하루 종일 감지합니다.']) }}
+      <input type="hidden" id="record_modes" name="record_modes" value="">
       {{ macros.setting_input_text('record_motion_pre', '감지 전 녹화(초)', value=arg['record_motion_pre'], col='3', desc=['움직임이 감지되기 이만큼 전부터 저장합니다.']) }}
       {{ macros.setting_input_text('record_motion_post', '감지 후 녹화(초)', value=arg['record_motion_post'], col='3', desc=['움직임이 끝난 뒤 이만큼 더 저장합니다. 그 안에 다시 움직이면 한 파일로 이어집니다.']) }}
-      <input type="hidden" id="record_cameras" name="record_cameras" value="{{ arg['record_cameras'] }}">
       {{ macros.setting_select('record_source', '녹화 화질', [['main', '메인 스트림 (고화질)'], ['sub', '서브 스트림 (저화질, 용량 작음)']], col='4', value=arg['record_source']) }}
       {{ macros.setting_checkbox('record_audio', '소리도 녹음', value=arg['record_audio']) }}
       {{ macros.setting_input_text('record_segment_min', '파일 길이(분)', value=arg['record_segment_min'], col='3', desc=['1~60. 정각 기준으로 나눕니다. 예: 10 → 00분, 10분, 20분...']) }}
@@ -56,11 +58,6 @@
       {{ macros.setting_input_text('record_max_gb', '최대 용량(GB)', value=arg['record_max_gb'], col='3', desc=['전체 녹화가 이 용량을 넘으면 오래된 것부터 자동 삭제. 0이면 제한 없음.']) }}
       {{ macros.setting_input_text('record_min_free_gb', '최소 디스크 여유(GB)', value=arg['record_min_free_gb'], col='3', desc=['디스크 여유 공간이 이보다 적으면 녹화를 멈춥니다.']) }}
     </form>
-    <!-- 체크박스는 form 밖에 둔다 (프레임워크 getFormdata가 form 안 체크박스 값을 True/False로 바꿈) -->
-    <div class="row" style="padding-top:10px; padding-bottom:10px">
-      <div class="col-sm-3 text-sm-right"><strong>자동 녹화할 카메라</strong></div>
-      <div class="col-sm-9"><div id="rec_cams"></div></div>
-    </div>
   </div>
 </div>
 
@@ -85,20 +82,40 @@ function send(command, a1, a2, a3, cb) {
   }, 'json').fail(function() { notify('요청 실패', 'danger'); });
 }
 
-// ---------------- 카메라 선택 ----------------
-function renderCamChecks() {
-  var sel = ($('#record_cameras').val() || '').split(',').filter(Boolean);
-  var all = sel.indexOf('all') >= 0;
-  var h = '<label><input type="checkbox" class="cc-all"' + (all ? ' checked' : '') + '> 전체 (새로 추가되는 카메라 포함)</label><br>';
+// ---------------- 카메라별 녹화 방식 ----------------
+var modes = {{ arg['record_modes_json'] | safe }};
+var MODE_NAMES = [['off', '수동 녹화만'], ['always', '상시 녹화'], ['schedule', '시간대 예약 녹화'], ['motion', '움직임 감지 녹화']];
+var RANGE_RE = /^([01]?\d|2[0-3]):[0-5]\d[-~](([01]?\d|2[0-3]):[0-5]\d|24:00)$/;
+
+function renderModes() {
+  var h = '';
   cameras.forEach(function(c) {
-    h += '<label><input type="checkbox" class="cc" value="' + c.id + '"' + (all || sel.indexOf(c.id) >= 0 ? ' checked' : '') + (all ? ' disabled' : '') + '> ' + esc(c.name) + '</label>';
+    var m = modes[c.id];
+    h += '<tr data-id="' + c.id + '"><td class="align-middle">' + esc(c.name) + '</td><td><select class="form-control form-control-sm cam-mode">' +
+      MODE_NAMES.map(function(x) { return '<option value="' + x[0] + '"' + (x[0] === m.mode ? ' selected' : '') + '>' + x[1] + '</option>'; }).join('') +
+      '</select></td><td><input type="text" class="form-control form-control-sm cam-schedule"><small class="cam-hint"></small></td></tr>';
   });
-  $('#rec_cams').html(cameras.length ? h : '<span class="text-muted small">등록된 카메라가 없습니다.</span>');
+  $('#cam_modes').html(h || '<tr><td class="text-muted small">등록된 카메라가 없습니다.</td></tr>');
+  cameras.forEach(function(c) { $('#cam_modes tr[data-id=' + c.id + '] .cam-schedule').val(modes[c.id].schedule); });
+  syncModes();
 }
-$('body').on('change', '.cc-all, .cc', function() {
-  $('#record_cameras').val($('.cc-all').is(':checked') ? 'all' : $('.cc:checked').map(function() { return this.value; }).get().join(','));
-  renderCamChecks();
-});
+
+function syncModes() {
+  var out = {};
+  $('#cam_modes tr[data-id]').each(function() {
+    var $r = $(this), mode = $r.find('.cam-mode').val(), $s = $r.find('.cam-schedule'), text = $.trim($s.val());
+    var parts = text.split(',').map(function(x) { return x.replace(/\s+/g, ''); }).filter(Boolean);
+    var bad = parts.some(function(x) { return !RANGE_RE.test(x); });
+    var use = mode === 'schedule' || mode === 'motion';
+    var hint = !use ? '' : bad ? '형식이 잘못됐습니다. 예: 09:00-18:00, 22:00-07:00' :
+      parts.length ? '' : mode === 'motion' ? '비워두면 하루 종일 감지' : '시간대를 입력해야 녹화됩니다.';
+    $s.toggle(use).attr('placeholder', '09:00-18:00, 22:00-07:00');
+    $r.find('.cam-hint').text(hint).attr('class', 'cam-hint ' + (bad || (mode === 'schedule' && !parts.length) ? 'text-danger' : 'text-muted'));
+    out[$r.data('id')] = { mode: mode, schedule: text };
+  });
+  $('#record_modes').val(JSON.stringify(out));
+}
+$('body').on('change input', '.cam-mode, .cam-schedule', syncModes);
 
 // ---------------- 상태 ----------------
 function loadStatus() {
@@ -108,7 +125,7 @@ function loadStatus() {
     var h = '<table class="table table-sm mb-2">';
     (ret.list || []).forEach(function(s) {
       var state = s.recording ? '<span class="rec-on">● 녹화 중</span> ' + REASON[s.reason] + ', ' + (s.kind === 'sub' ? '서브' : '메인') + ', ' + dur(s.uptime)
-        : s.standby ? '<span class="text-success">움직임 감시 중</span>' : s.starting ? '연결 중...' : s.error ? '<span class="text-danger">다시 시도 중: ' + esc(s.error) + '</span>' : '<span class="text-muted">대기</span>';
+        : s.standby ? '<span class="text-success">움직임 감시 중</span>' : s.starting ? '연결 중...' : s.error ? '<span class="text-danger">다시 시도 중: ' + esc(s.error) + '</span>' : '<span class="text-muted">' + (s.mode === 'off' ? '꺼짐 (수동 녹화만)' : '대기 (녹화 시간대 아님)') + '</span>';
       if (s.motion_error) state += '<br><small class="text-danger">움직임 감지 연결 실패: ' + esc(s.motion_error) + '</small>';
       h += '<tr><td>' + esc(s.name) + '</td><td>' + state + '</td><td class="text-right">' +
         '<button class="btn btn-sm ' + (s.manual ? 'btn-danger' : 'btn-outline-danger') + ' btn-rec" data-id="' + s.id + '" data-on="' + (s.manual ? 1 : 0) + '">' +
@@ -197,7 +214,7 @@ $('#g_date').on('change', function() { closeVideo(); loadFiles(); });
 $('#btn_refresh').on('click', loadDates);
 
 $(function() {
-  renderCamChecks();
+  renderModes();
   $('#g_cam').html(cameras.map(function(c) { return '<option value="' + c.id + '">' + esc(c.name) + '</option>'; }).join(''));
   var saved = lsGet('ff_onvif_rcam');
   if (saved && cameras.some(function(c) { return c.id === saved; })) $('#g_cam').val(saved);
