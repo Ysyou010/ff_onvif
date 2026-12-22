@@ -89,7 +89,7 @@ def in_ranges(ranges, minute):
 
 
 def cam_settings(cam_ids):
-    """카메라별 자동 녹화 설정 {cam_id: {'mode': off|always|schedule|motion, 'schedule': '시간대'}}"""
+    """카메라별 자동 녹화 설정 {cam_id: {'mode': off|always|schedule|motion, 'schedule': '시간대', 'source': main|sub}}"""
     saved = None
     try:
         saved = json.loads(capture._get('record_modes') or 'null')
@@ -104,8 +104,9 @@ def cam_settings(cam_ids):
     out = {}
     for i in cam_ids:
         v = saved.get(i) if isinstance(saved.get(i), dict) else {}
-        mode = v.get('mode')
-        out[i] = {'mode': mode if mode in MODES else 'off', 'schedule': str(v.get('schedule') or '').strip()}
+        mode, source = v.get('mode'), v.get('source') or capture._get('record_source', 'main')   # 화질이 없으면 예전 공통 설정
+        out[i] = {'mode': mode if mode in MODES else 'off', 'schedule': str(v.get('schedule') or '').strip(),
+                  'source': 'sub' if source == 'sub' else 'main'}
     return out
 
 
@@ -125,9 +126,9 @@ def _reason(cam_id, conf, now):
     return ''
 
 
-def _config(cam, reason):
+def _config(cam, reason, source):
     """바뀌면 녹화를 다시 시작해야 하는 값들"""
-    kind = 'sub' if capture._get('record_source', 'main') == 'sub' and cam.get('rtsp_sub') else 'main'
+    kind = 'sub' if source == 'sub' and cam.get('rtsp_sub') else 'main'
     return {
         'kind': kind,
         'motion': reason == 'motion',
@@ -269,7 +270,8 @@ def _tick(get_cameras):
     for cam_id in [k for k, until in list(_manual.items()) if until <= time.time()]:
         _manual.pop(cam_id, None)
 
-    wanted = {i: r for i, r in ((i, _reason(i, conf, now)) for i, conf in cam_settings(cams).items()) if r}
+    settings = cam_settings(cams)
+    wanted = {i: r for i, r in ((i, _reason(i, conf, now)) for i, conf in settings.items()) if r}
     if wanted:
         root = record_root()
         os.makedirs(root, exist_ok=True)
@@ -289,7 +291,7 @@ def _tick(get_cameras):
             if cam and stream.active(old['key']):
                 conf = old['conf']
                 _resume_live(old['key'], conf['url'], conf['desc'])
-        elif _config(cams[cam_id], reason) != rec['conf']:
+        elif _config(cams[cam_id], reason, settings[cam_id]['source']) != rec['conf']:
             _terminate(cam_id, '설정 변경')
         else:
             rec['reason'] = reason
@@ -309,7 +311,7 @@ def _tick(get_cameras):
         if cam_id in _recs or _fails.get(cam_id, {}).get('next', 0) > time.time():
             continue
         try:
-            _launch(cams[cam_id], _config(cams[cam_id], reason), reason)
+            _launch(cams[cam_id], _config(cams[cam_id], reason, settings[cam_id]['source']), reason)
         except Exception as e:
             _failed(cam_id, f"{cams[cam_id].get('name')}: {e}")
 

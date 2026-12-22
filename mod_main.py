@@ -45,7 +45,7 @@ class ModuleMain(PluginModuleBase):
             'capture_source': 'main',
             'capture_path': capture.DEFAULT_PATH,
             'capture_keep_days': '30',
-            'record_modes': '',         # 카메라별 설정 JSON. 비어 있으면 아래 예전 공통 설정 3개를 이어받음
+            'record_modes': '',         # 카메라별 설정 JSON. 비어 있으면 예전 공통 설정(record_mode, schedule, cameras, source)을 이어받음
             'record_mode': 'off',
             'record_schedule': '',
             'record_cameras': 'all',
