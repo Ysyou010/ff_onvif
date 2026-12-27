@@ -112,13 +112,36 @@ def match_rule(rules, when):
     return ''
 
 
-def _target_cameras(all_cams):
-    sel = [x for x in (_get('capture_cameras') or '').split(',') if x]
-    if not sel:
-        return []
-    if 'all' in sel:
-        return all_cams
-    return [c for c in all_cams if c['id'] in sel]
+CAM_MODES = ('common', 'own', 'off')
+
+
+def cam_settings(cam_ids):
+    """카메라별 캡처 설정 {cam_id: {'mode': common|own|off, 'rules': 개별 일정}}"""
+    try:
+        saved = json.loads(_get('capture_cam_modes') or 'null')
+    except ValueError:
+        P.logger.error('[캡처] 카메라별 설정을 읽을 수 없습니다. 캡처 탭에서 다시 저장하세요.')
+        return {i: {'mode': 'off', 'rules': []} for i in cam_ids}
+    if not isinstance(saved, dict):
+        # 카메라별 설정을 저장하기 전: 예전에 선택한 카메라만 공통 일정을 사용
+        sel = [x for x in (_get('capture_cameras') or '').split(',') if x]
+        saved = {i: {'mode': 'common' if 'all' in sel or i in sel else 'off'} for i in cam_ids}
+    out = {}
+    for i in cam_ids:
+        v = saved.get(i) if isinstance(saved.get(i), dict) else {}   # 새로 추가한 카메라는 공통 일정
+        rules = v.get('rules') if isinstance(v.get('rules'), list) else []
+        out[i] = {'mode': v.get('mode') if v.get('mode') in CAM_MODES else 'common',
+                  'rules': [r for r in rules if isinstance(r, dict)]}
+    return out
+
+
+def camera_rules(cams):
+    """[(카메라, 적용할 일정)]. 캡처 안 함이거나 일정이 없는 카메라는 제외"""
+    settings = cam_settings([c['id'] for c in cams])
+    common = schedule_rules()
+    pairs = ((c, common if settings[c['id']]['mode'] == 'common' else
+              settings[c['id']]['rules'] if settings[c['id']]['mode'] == 'own' else []) for c in cams)
+    return [(c, rules) for c, rules in pairs if rules]
 
 
 def cam_dirname(cam, root=None):
@@ -243,16 +266,16 @@ def _scheduler(get_cameras):
             minute_key = now.strftime('%Y%m%d%H%M')
             if minute_key in done:
                 continue
-            reason = match_rule(schedule_rules(), now)
-            if not reason:
+            due = [(c, r) for c, r in ((c, match_rule(rules, now)) for c, rules in camera_rules(get_cameras())) if r]
+            if not due:
                 continue
             done.add(minute_key)
             if len(done) > 100:
                 done = {k for k in done if k >= minute_key[:8]}
-            cams = _target_cameras(get_cameras())
-            if cams:
-                P.logger.info(f"[캡처] 예약 실행 ({reason}) {len(cams)}대")
-                threading.Thread(target=capture_cameras, args=(cams, ' 예약'), daemon=True).start()
+            cams = [c for c, _ in due]
+            reasons = ', '.join(f"{c.get('name')}: {r}" for c, r in due)
+            P.logger.info(f"[캡처] 예약 실행 {len(cams)}대 ({reasons})")
+            threading.Thread(target=capture_cameras, args=(cams, ' 예약'), daemon=True).start()
             if time.time() - _last_cleanup > 3600:
                 _last_cleanup = time.time()
                 cleanup_old()
@@ -267,22 +290,22 @@ def start_scheduler(get_cameras):
         threading.Thread(target=_scheduler, args=(get_cameras,), daemon=True, name='ff_onvif_capture').start()
 
 
-def next_runs(count=5):
-    """다음 예약 시각 미리보기"""
+def next_runs(cams, count=3):
+    """카메라별 다음 예약 시각 미리보기 {cam_id: ['MM-DD(요일) HH:MM']}"""
     if not P.ModelSetting.get_bool('capture_enabled'):
-        return []
-    rules = schedule_rules()
-    if not rules:
-        return []
-    now = datetime.datetime.now().replace(second=0, microsecond=0)
-    out, t = [], now + datetime.timedelta(minutes=1)
-    for _ in range(60 * 24 * 8):     # 주 1회 일정도 보이도록 8일 앞까지
-        if match_rule(rules, t):
-            out.append(f"{t.strftime('%m-%d')}({DAY_NAMES[t.weekday()]}) {t.strftime('%H:%M')}")
-            if len(out) >= count:
-                break
-        t += datetime.timedelta(minutes=1)
-    return out
+        return {}
+    start = datetime.datetime.now().replace(second=0, microsecond=0)
+    result = {}
+    for cam, rules in camera_rules(cams):
+        out, t = [], start + datetime.timedelta(minutes=1)
+        for _ in range(60 * 24 * 8):     # 주 1회 일정도 보이도록 8일 앞까지
+            if match_rule(rules, t):
+                out.append(f"{t.strftime('%m-%d')}({DAY_NAMES[t.weekday()]}) {t.strftime('%H:%M')}")
+                if len(out) >= count:
+                    break
+            t += datetime.timedelta(minutes=1)
+        result[cam['id']] = out
+    return result
 
 
 # ---------------------------------------------------------------- 갤러리

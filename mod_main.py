@@ -43,6 +43,7 @@ class ModuleMain(PluginModuleBase):
             'capture_interval': '0',
             'capture_schedule': '',     # 요일·시간대별 일정 JSON. 비어 있으면 예전 capture_times/interval을 이어받음
             'capture_cameras': 'all',
+            'capture_cam_modes': '',    # 카메라별 설정 JSON. 비어 있으면 예전 capture_cameras 선택을 이어받음
             'capture_source': 'main',
             'capture_path': capture.DEFAULT_PATH,
             'capture_keep_days': '30',
@@ -113,6 +114,8 @@ class ModuleMain(PluginModuleBase):
                 arg['record_modes_json'] = json.dumps(conf, ensure_ascii=False).replace('<', '\\u003c')
             if sub == 'capture':
                 arg['capture_rules_json'] = json.dumps(capture.schedule_rules(), ensure_ascii=False).replace('<', '\\u003c')
+                conf = capture.cam_settings([c['id'] for c in cams])
+                arg['capture_cam_modes_json'] = json.dumps(conf, ensure_ascii=False).replace('<', '\\u003c')
             if sub == 'setting':
                 use_apikey = F.SystemModelSetting.get_bool('use_apikey')
                 arg['apikey'] = F.SystemModelSetting.get('apikey') if use_apikey else ''
@@ -239,7 +242,7 @@ class ModuleMain(PluginModuleBase):
                                 'msg': f'{ok}/{len(results)}대 캡처 완료' + ('<br>' + '<br>'.join(fails) if fails else '')})
 
             if command == 'capture_next':
-                return jsonify({'ret': 'success', 'list': capture.next_runs()})
+                return jsonify({'ret': 'success', 'list': capture.next_runs(self.get_cameras())})
 
             if command == 'capture_dates':
                 cam = self.get_camera(arg1)

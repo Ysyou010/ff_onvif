@@ -9,7 +9,11 @@
   .rule-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 6px; }
   .rule-row input[type=time] { width: 130px; }
   .rule-row input[type=number] { width: 80px; }
-  #cap_cams label { margin-right: 14px; font-weight: normal; }
+  .cam-box { border: 1px solid rgba(128,128,128,.3); border-radius: 6px; padding: 10px 12px; margin-bottom: 8px; }
+  .cam-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .cam-head strong { flex: 1 1 120px; }
+  .cam-head select { width: auto; }
+  .cam-own { margin-top: 10px; }
   #viewer_img { max-width: 100%; max-height: 75vh; display: block; margin: 0 auto; }
 </style>
 
@@ -21,33 +25,23 @@
       <h5 class="mb-0">예약 캡처</h5>
       <div>
         <button class="btn btn-sm btn-outline-primary" id="globalSettingSaveBtn"><i class="fa fa-save"></i> 설정 저장</button>
-        <button class="btn btn-sm btn-outline-success" id="btn_capture_all"><i class="fa fa-camera"></i> 지금 캡처 (선택 카메라)</button>
+        <button class="btn btn-sm btn-outline-success" id="btn_capture_all"><i class="fa fa-camera"></i> 지금 캡처 (캡처 안 함 제외)</button>
       </div>
     </div>
     <form id="setting" name="setting">
       {{ macros.setting_checkbox('capture_enabled', '예약 캡처 사용', value=arg['capture_enabled']) }}
       <input type="hidden" id="capture_schedule" name="capture_schedule" value="">
-      <input type="hidden" id="capture_cameras" name="capture_cameras" value="{{ arg['capture_cameras'] }}">
+      <input type="hidden" id="capture_cam_modes" name="capture_cam_modes" value="">
       {{ macros.setting_select('capture_source', '캡처 화질', [['main', '메인 스트림 (고화질)'], ['sub', '서브 스트림 (저화질, 빠름)']], col='4', value=arg['capture_source']) }}
       {{ macros.setting_input_text('capture_path', '저장 경로', value=arg['capture_path'], desc=['컨테이너 내부 경로. 하위에 카메라이름_id/날짜/시분초.jpg 로 저장됩니다.']) }}
       {{ macros.setting_input_text('capture_keep_days', '보관 기간(일)', value=arg['capture_keep_days'], col='3', desc=['지난 날짜 폴더는 자동 삭제. 0이면 삭제 안 함.']) }}
     </form>
-    <!-- 요일 버튼과 입력칸은 form 밖에 두고, 값은 capture_schedule에 모아서 저장한다 -->
-    <div class="row" style="padding-top:10px">
-      <div class="col-sm-3 text-sm-right"><strong>캡처 일정</strong></div>
-      <div class="col-sm-9">
-        <div id="cap_rules"></div>
-        <button type="button" class="btn btn-sm btn-outline-primary btn-rule-add" data-type="every"><i class="fa fa-plus"></i> 시간대 반복 추가</button>
-        <button type="button" class="btn btn-sm btn-outline-primary btn-rule-add" data-type="at"><i class="fa fa-plus"></i> 지정 시각 추가</button>
-        <div class="small text-muted mt-1">시간대 반복은 시작 시각부터 간격마다 캡처하며 끝 시각도 포함합니다. 시작과 끝이 같으면 하루 종일이고, 자정을 넘기는 시간대의 요일은 시작하는 날 기준입니다. 바꾼 뒤 "설정 저장"을 누르세요.</div>
-      </div>
-    </div>
-    <!-- 체크박스는 form 밖에 둔다 (프레임워크 getFormdata가 form 안 체크박스 값을 True/False로 바꿈) -->
-    <div class="row" style="padding-top:10px; padding-bottom:10px">
-      <div class="col-sm-3 text-sm-right"><strong>캡처할 카메라</strong></div>
-      <div class="col-sm-9"><div id="cap_cams"></div></div>
-    </div>
-    <div class="small text-muted mt-1">다음 예약: <span id="next_runs">-</span></div>
+    <!-- 요일 버튼과 입력칸은 form 밖에 두고, 값은 capture_schedule / capture_cam_modes에 모아서 저장한다 -->
+    <strong>공통 일정</strong>
+    <div class="rules mt-2" data-key=""></div>
+    <strong class="d-block mt-3">카메라별 설정</strong>
+    <div id="cam_modes" class="mt-2"></div>
+    <div class="small text-muted">시간대 반복은 시작 시각부터 간격마다 캡처하며 끝 시각도 포함합니다. 시작과 끝이 같으면 하루 종일이고, 자정을 넘기는 시간대의 요일은 시작하는 날 기준입니다. 바꾼 뒤 "설정 저장"을 누르세요.</div>
   </div>
 
   <!-- 갤러리 -->
@@ -93,25 +87,16 @@ function esc(s) { return $('<div>').text(s == null ? '' : String(s)).html(); }
 function lsGet(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
 function lsSet(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
 
-// ---------------- 카메라 선택 체크박스 ----------------
-function renderCamChecks() {
-  var sel = ($('#capture_cameras').val() || '').split(',').filter(Boolean);
-  var all = sel.indexOf('all') >= 0;
-  var h = '<label><input type="checkbox" class="cc-all"' + (all ? ' checked' : '') + '> 전체 (새로 추가되는 카메라 포함)</label><br>';
-  cameras.forEach(function(c) {
-    h += '<label><input type="checkbox" class="cc" value="' + c.id + '"' + (all || sel.indexOf(c.id) >= 0 ? ' checked' : '') + (all ? ' disabled' : '') + '> ' + esc(c.name) + '</label>';
-  });
-  if (!cameras.length) h = '<span class="text-muted small">등록된 카메라가 없습니다.</span>';
-  $('#cap_cams').html(h);
-}
-$('body').on('change', '.cc-all, .cc', function() {
-  if ($('.cc-all').is(':checked')) { $('#capture_cameras').val('all'); }
-  else { $('#capture_cameras').val($('.cc:checked').map(function() { return this.value; }).get().join(',')); }
-  renderCamChecks();
-});
-
 // ---------------- 요일/시간대 일정 ----------------
-var rules = {{ arg['capture_rules_json'] | safe }};
+var common = {{ arg['capture_rules_json'] | safe }};
+var modes = {{ arg['capture_cam_modes_json'] | safe }};
+var MODE_NAMES = [['common', '공통 일정'], ['own', '개별 일정'], ['off', '캡처 안 함']];
+
+function listOf(key) { return key ? modes[key].rules : common; }
+function box(key) { return $('.rules').filter(function() { return $(this).attr('data-key') === key; }); }
+function keyOf(el) { return $(el).closest('.rules').attr('data-key'); }
+function idxOf(el) { return $(el).closest('.rule-row').data('i'); }
+function ruleOf(el) { return listOf(keyOf(el))[idxOf(el)]; }
 
 function ruleWarn(r) {
   if (!r.days) return '요일을 골라 주세요.';
@@ -120,49 +105,78 @@ function ruleWarn(r) {
   return '';
 }
 function syncRules() {
-  rules.forEach(function(r, i) { $('.rule-row[data-i=' + i + '] .rule-note').text(ruleWarn(r)); });
-  $('#capture_schedule').val(JSON.stringify(rules));
+  $('.rules').each(function() {
+    var list = listOf($(this).attr('data-key'));
+    $(this).find('.rule-row').each(function() { $(this).find('.rule-note').text(ruleWarn(list[$(this).data('i')])); });
+  });
+  $('#capture_schedule').val(JSON.stringify(common));
+  $('#capture_cam_modes').val(JSON.stringify(modes));
 }
-function renderRules() {
+function renderRules(key) {
   function time(cls, title, v) { return '<input type="time" class="form-control form-control-sm ' + cls + '" title="' + title + '" value="' + esc(v || '') + '">'; }
-  $('#cap_rules').html(rules.map(function(r, i) {
+  var rows = listOf(key).map(function(r, i) {
     var body = r.type === 'at' ? time('rule-start', '캡처 시각', r.start) + ' 에 1번' :
       time('rule-start', '시작 시각', r.start) + ' 부터 ' + time('rule-end', '끝 시각', r.end) + ' 까지 ' +
       '<input type="number" min="1" class="form-control form-control-sm rule-interval" title="간격(분)" value="' + esc(r.interval) + '"> 분마다';
     return '<div class="rule-row" data-i="' + i + '">' + dayPicker(r.days) + ' ' + body +
       ' <button type="button" class="btn btn-sm btn-outline-danger btn-rule-del" title="이 일정 삭제"><i class="fa fa-trash"></i></button> <small class="rule-note text-danger"></small></div>';
-  }).join('') || '<div class="small text-muted mb-2">일정이 없습니다.</div>');
+  }).join('') || '<div class="small text-muted mb-2">일정이 없습니다.</div>';
+  box(key).html(rows +
+    '<button type="button" class="btn btn-sm btn-outline-primary btn-rule-add" data-type="every"><i class="fa fa-plus"></i> 시간대 반복 추가</button> ' +
+    '<button type="button" class="btn btn-sm btn-outline-primary btn-rule-add" data-type="at"><i class="fa fa-plus"></i> 지정 시각 추가</button>');
   syncRules();
 }
-function ruleOf(el) { return rules[$(el).closest('.rule-row').data('i')]; }
-$('body').on('change input', '.rule-start, .rule-end', function() {
+function renderCams() {
+  $('#cam_modes').html(cameras.map(function(c) {
+    var m = modes[c.id];
+    return '<div class="cam-box" data-id="' + c.id + '"><div class="cam-head"><strong>' + esc(c.name) + '</strong>' +
+      '<select class="form-control form-control-sm cam-mode" title="캡처 일정">' + MODE_NAMES.map(function(x) {
+        return '<option value="' + x[0] + '"' + (x[0] === m.mode ? ' selected' : '') + '>' + x[1] + '</option>';
+      }).join('') + '</select></div>' +
+      (m.mode === 'own' ? '<div class="cam-own rules" data-key="' + c.id + '"></div>' : '') +
+      '<div class="small text-muted mt-1">다음 예약: <span class="next-run">-</span></div></div>';
+  }).join('') || '<span class="text-muted small">등록된 카메라가 없습니다.</span>');
+  cameras.forEach(function(c) { if (modes[c.id].mode === 'own') renderRules(c.id); });
+  syncRules();
+}
+$('body').on('change', '.cam-mode', function() {
+  var m = modes[$(this).closest('.cam-box').attr('data-id')];
+  m.mode = this.value;
+  // 개별 일정을 처음 고르면 공통 일정을 복사해 두고 고치게 한다
+  if (m.mode === 'own' && !m.rules.length) m.rules = JSON.parse(JSON.stringify(common));
+  renderCams(); loadNext();
+}).on('change input', '.rule-start, .rule-end', function() {
   ruleOf(this)[$(this).hasClass('rule-start') ? 'start' : 'end'] = this.value.slice(0, 5); syncRules();
 }).on('change input', '.rule-interval', function() {
   ruleOf(this).interval = parseInt(this.value, 10) || 0; syncRules();
 }).on('click', '.btn-day, .btn-day-set', function() {
-  var r = ruleOf(this); r.days = pickDays(r.days, this); renderRules();
+  var r = ruleOf(this); r.days = pickDays(r.days, this); renderRules(keyOf(this));
 }).on('click', '.btn-rule-del', function() {
-  rules.splice($(this).closest('.rule-row').data('i'), 1); renderRules();
+  var key = keyOf(this); listOf(key).splice(idxOf(this), 1); renderRules(key);
 }).on('click', '.btn-rule-add', function() {
-  rules.push($(this).data('type') === 'at' ? { days: ALL_DAYS, type: 'at', start: '12:00' } :
+  var key = keyOf(this);
+  listOf(key).push($(this).data('type') === 'at' ? { days: ALL_DAYS, type: 'at', start: '12:00' } :
     { days: ALL_DAYS, type: 'every', start: '09:00', end: '18:00', interval: 60 });
-  renderRules();
+  renderRules(key);
 });
 
 function globalSettingSaveAfter() { loadNext(); }
 
+// 저장된 설정 기준
 function loadNext() {
   globalSendCommand('capture_next', null, null, null, function(ret) {
-    $('#next_runs').text(ret.list && ret.list.length ? ret.list.join(', ') : '없음 (사용 꺼짐 또는 일정 없음)');
+    $('.cam-box').each(function() {
+      var times = (ret.list || {})[$(this).attr('data-id')];
+      $(this).find('.next-run').text(times && times.length ? times.join(', ') : '없음');
+    });
   });
 }
 
 $('#btn_capture_all').on('click', function(e) {
   e.preventDefault();
-  var sel = $('#capture_cameras').val();
-  if (!sel) { notify('캡처할 카메라를 선택하세요.', 'warning'); return; }
+  var ids = cameras.map(function(c) { return c.id; }).filter(function(id) { return modes[id].mode !== 'off'; });
+  if (!ids.length) { notify('캡처할 카메라가 없습니다. 모두 "캡처 안 함"입니다.', 'warning'); return; }
   var $b = $(this).prop('disabled', true).find('i').attr('class', 'fa fa-spinner fa-spin').end();
-  var ids = sel === 'all' ? ['all'] : sel.split(',');
   var pending = ids.length;
   ids.forEach(function(id) {
     globalSendCommand('capture_now', id, null, null, function() {
@@ -248,8 +262,8 @@ $('#btn_del_date').on('click', function() {
 });
 
 $(function() {
-  renderRules();
-  renderCamChecks();
+  renderRules('');
+  renderCams();
   loadNext();
   $('#g_cam').html(cameras.map(function(c) { return '<option value="' + c.id + '">' + esc(c.name) + '</option>'; }).join(''));
   var saved = lsGet('ff_onvif_gcam');
