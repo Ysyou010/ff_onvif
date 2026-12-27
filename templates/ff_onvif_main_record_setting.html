@@ -6,14 +6,17 @@
   .cam-head strong { flex: 1 1 120px; }
   .cam-head select { width: auto; }
   .cam-times { margin-top: 10px; }
-  .day-bar { position: relative; height: 16px; border-radius: 4px; background: rgba(128,128,128,.25); overflow: hidden; }
+  .week-row { display: flex; align-items: center; gap: 6px; margin-bottom: 2px; font-size: 11px; }
+  .week-row b { width: 14px; font-weight: normal; }
+  .day-bar { position: relative; flex: 1; height: 10px; border-radius: 3px; background: rgba(128,128,128,.25); overflow: hidden; }
   .day-bar span { position: absolute; top: 0; bottom: 0; background: #28a745; }
-  .day-scale { display: flex; justify-content: space-between; font-size: 11px; opacity: .7; margin-bottom: 6px; }
+  .day-scale { display: flex; justify-content: space-between; font-size: 11px; opacity: .7; margin: 0 0 6px 20px; }
   .range-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 6px; }
   .range-row input { width: 130px; }
 </style>
 
 <div>
+  {% include 'ff_onvif_days.html' %}
   {% include 'ff_onvif_record_status.html' %}
 
   <!-- 설정 -->
@@ -51,12 +54,16 @@ var MODE_NAMES = [['off', '수동 녹화만'], ['always', '상시 녹화'], ['sc
 var PRESETS = [['낮', '09:00', '18:00'], ['밤', '22:00', '07:00'], ['하루 종일', '00:00', '00:00']];
 var TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
 
-// 저장 형식 '09:00-18:00, 22:00-07:00' <-> [['09:00','18:00'], ...]. 끝 시각 24:00은 00:00으로 다룬다
+// 저장 형식 '09:00-18:00, 56@22:00-07:00' <-> [{days, start, end}]. '@' 앞은 요일(없으면 매일). 끝 시각 24:00은 00:00으로 다룬다
 function parseRanges(text) {
   return (text || '').split(',').map(function(x) { return x.replace(/\s+/g, ''); }).filter(Boolean).map(function(x) {
-    var p = x.split(/[-~]/).map(function(t) { t = t === '24:00' ? '00:00' : /^\d:/.test(t) ? '0' + t : t; return TIME_RE.test(t) ? t : ''; });
-    return [p[0] || '', p[1] || ''];
+    var at = x.indexOf('@'), days = at < 0 ? ALL_DAYS : x.slice(0, at);
+    var p = x.slice(at + 1).split(/[-~]/).map(function(t) { t = t === '24:00' ? '00:00' : /^\d:/.test(t) ? '0' + t : t; return TIME_RE.test(t) ? t : ''; });
+    return { days: days, start: p[0] || '', end: p[1] || '' };
   });
+}
+function formatRange(r) {
+  return (r.days === ALL_DAYS ? '' : r.days + '@') + (r.start || '?') + '-' + (r.end || '?');
 }
 function mins(t) { return parseInt(t.slice(0, 2), 10) * 60 + parseInt(t.slice(3), 10); }
 function options(list, value) {
@@ -72,7 +79,7 @@ function renderModes() {
       '<select class="form-control form-control-sm cam-mode" title="녹화 방식">' + options(MODE_NAMES, m.mode) + '</select>' +
       '<select class="form-control form-control-sm cam-source" title="녹화 화질">' +
       options([['main', '고화질 (메인)']].concat(c.rtsp_sub ? [['sub', '저화질 (서브)']] : []), m.source) + '</select></div>' +
-      '<div class="cam-times"><div class="day-bar"></div><div class="day-scale"><span>0시</span><span>6시</span><span>12시</span><span>18시</span><span>24시</span></div>' +
+      '<div class="cam-times">' + DAY_NAMES.map(function(n) { return '<div class="week-row"><b>' + n + '</b><div class="day-bar"></div></div>'; }).join('') + '<div class="day-scale"><span>0시</span><span>6시</span><span>12시</span><span>18시</span><span>24시</span></div>' +
       '<div class="ranges"></div><div class="range-row"><button type="button" class="btn btn-sm btn-outline-primary btn-range-add"><i class="fa fa-plus"></i> 시간대 추가</button>' +
       '<span class="small text-muted">바로 넣기:</span>' + PRESETS.map(function(p, i) {
         return '<button type="button" class="btn btn-sm btn-outline-secondary btn-preset" data-i="' + i + '">' + p[0] + (i < 2 ? ' ' + p[1] + '~' + p[2] : '') + '</button>';
@@ -85,39 +92,48 @@ function camBox(id) { return $('.cam-box').filter(function() { return $(this).at
 
 function renderRanges(id) {
   camBox(id).find('.ranges').html(modes[id].ranges.map(function(r, i) {
-    return '<div class="range-row" data-i="' + i + '"><input type="time" class="form-control form-control-sm range-start" title="시작 시각" value="' + r[0] + '"> 부터 ' +
-      '<input type="time" class="form-control form-control-sm range-end" title="끝 시각" value="' + r[1] + '"> 까지' +
+    return '<div class="range-row" data-i="' + i + '">' + dayPicker(r.days) +
+      ' <input type="time" class="form-control form-control-sm range-start" title="시작 시각" value="' + r.start + '"> 부터 ' +
+      '<input type="time" class="form-control form-control-sm range-end" title="끝 시각" value="' + r.end + '"> 까지' +
       ' <button type="button" class="btn btn-sm btn-outline-danger btn-range-del" title="이 시간대 삭제"><i class="fa fa-trash"></i></button> <small class="range-note text-muted"></small></div>';
   }).join(''));
   updateCam(id);
 }
 
 function updateCam(id) {
-  var m = modes[id], $b = camBox(id), bar = '', missing = false;
-  function part(a, b) { bar += '<span style="left:' + a / 14.4 + '%; width:' + (b - a) / 14.4 + '%"></span>'; }
+  var m = modes[id], $b = camBox(id), bars = DAY_NAMES.map(function() { return ''; }), missing = false, noDay = false;
+  function part(d, a, b) { bars[d % 7] += '<span style="left:' + a / 14.4 + '%; width:' + (b - a) / 14.4 + '%"></span>'; }
   m.ranges.forEach(function(r, i) {
     var note = '';
-    if (!r[0] || !r[1]) { missing = true; }
+    if (!r.days) noDay = true;
+    if (!r.start || !r.end) { missing = true; }
     else {
-      var a = mins(r[0]), b = mins(r[1]);
-      if (a < b) part(a, b);
-      else if (a === b) { part(0, 1440); note = '하루 종일'; }
-      else { part(a, 1440); part(0, b); note = b ? '다음 날 ' + r[1] + '까지' : '자정까지'; }
+      var a = mins(r.start), b = mins(r.end);
+      if (a === b) note = '하루 종일';
+      else if (a > b) note = b ? '다음 날 ' + r.end + '까지' : '자정까지';
+      r.days.split('').forEach(function(x) {
+        var d = +x;
+        if (a < b) part(d, a, b);
+        else if (a === b) part(d, 0, 1440);
+        else { part(d, a, 1440); part(d + 1, 0, b); }
+      });
     }
     $b.find('.range-row[data-i=' + i + '] .range-note').text(note);
   });
-  if (m.mode === 'motion' && !m.ranges.length) part(0, 1440);
-  $b.find('.day-bar').html(bar);
+  if (m.mode === 'motion' && !m.ranges.length) DAY_NAMES.forEach(function(n, d) { part(d, 0, 1440); });
+  $b.find('.day-bar').each(function(d) { $(this).html(bars[d]); });
   $b.find('.cam-times').toggle(m.mode === 'schedule' || m.mode === 'motion');
   var warn = missing ? '시작과 끝 시각을 모두 골라 주세요. 빈 시간대는 적용되지 않습니다.' :
+    noDay ? '요일을 골라 주세요. 요일이 없는 시간대는 적용되지 않습니다.' :
     m.mode === 'schedule' && !m.ranges.length ? '시간대를 추가해야 녹화됩니다.' : '';
-  $b.find('.cam-hint').attr('class', 'cam-hint ' + (warn ? 'text-danger' : 'text-muted'))
-    .text(warn || (m.mode === 'motion' ? (m.ranges.length ? '초록색 시간에만 움직임을 감지합니다.' : '하루 종일 감지합니다. 특정 시간에만 감지하려면 시간대를 추가하세요.') : '초록색 시간에 매일 녹화합니다.'));
+  var info = m.mode === 'motion' ? (m.ranges.length ? '초록색 시간에만 움직임을 감지합니다.' : '하루 종일 감지합니다. 특정 시간에만 감지하려면 시간대를 추가하세요.') : '초록색 시간에 매주 녹화합니다.';
+  if (m.ranges.length) info += ' 자정을 넘기는 시간대의 요일은 시작하는 날 기준입니다.';
+  $b.find('.cam-hint').attr('class', 'cam-hint ' + (warn ? 'text-danger' : 'text-muted')).text(warn || info);
   var out = {};
   cameras.forEach(function(c) {
     var x = modes[c.id];
     // 덜 채운 시간대도 '?'로 남긴다. 지워 버리면 움직임 감지가 '하루 종일'로 바뀌기 때문
-    out[c.id] = { mode: x.mode, source: x.source, schedule: x.ranges.map(function(r) { return (r[0] || '?') + '-' + (r[1] || '?'); }).join(', ') };
+    out[c.id] = { mode: x.mode, source: x.source, schedule: x.ranges.map(formatRange).join(', ') };
   });
   $('#record_modes').val(JSON.stringify(out));
 }
@@ -126,24 +142,27 @@ function boxId(el) { return $(el).closest('.cam-box').attr('data-id'); }
 $('body').on('change', '.cam-mode', function() {
   var id = boxId(this), m = modes[id];
   m.mode = this.value;
-  if (m.mode === 'schedule' && !m.ranges.length) m.ranges.push(['09:00', '18:00']);
+  if (m.mode === 'schedule' && !m.ranges.length) m.ranges.push({ days: ALL_DAYS, start: '09:00', end: '18:00' });
   renderRanges(id);
 }).on('change', '.cam-source', function() {
   var id = boxId(this); modes[id].source = this.value; updateCam(id);
 }).on('change input', '.range-start, .range-end', function() {
   var id = boxId(this);
-  modes[id].ranges[$(this).closest('.range-row').data('i')][$(this).hasClass('range-start') ? 0 : 1] = this.value.slice(0, 5);
+  modes[id].ranges[$(this).closest('.range-row').data('i')][$(this).hasClass('range-start') ? 'start' : 'end'] = this.value.slice(0, 5);
   updateCam(id);
 }).on('click', '.btn-range-add', function() {
-  var id = boxId(this); modes[id].ranges.push(['', '']); renderRanges(id);
+  var id = boxId(this); modes[id].ranges.push({ days: ALL_DAYS, start: '', end: '' }); renderRanges(id);
   camBox(id).find('.range-start').last().focus();
 }).on('click', '.btn-range-del', function() {
   var id = boxId(this); modes[id].ranges.splice($(this).closest('.range-row').data('i'), 1); renderRanges(id);
+}).on('click', '.btn-day, .btn-day-set', function() {
+  var id = boxId(this), r = modes[id].ranges[$(this).closest('.range-row').data('i')];
+  r.days = pickDays(r.days, this); renderRanges(id);
 }).on('click', '.btn-preset', function() {
-  var id = boxId(this), p = PRESETS[$(this).data('i')], r = [p[1], p[2]];
-  var list = modes[id].ranges.filter(function(x) { return x[0] || x[1]; });
-  if (r[0] === r[1]) list = [r];
-  else if (!list.some(function(x) { return x[0] === r[0] && x[1] === r[1]; })) list.push(r);
+  var id = boxId(this), p = PRESETS[$(this).data('i')], r = { days: ALL_DAYS, start: p[1], end: p[2] };
+  var list = modes[id].ranges.filter(function(x) { return x.start || x.end; });
+  if (r.start === r.end) list = [r];
+  else if (!list.some(function(x) { return formatRange(x) === formatRange(r); })) list.push(r);
   modes[id].ranges = list; renderRanges(id);
 });
 

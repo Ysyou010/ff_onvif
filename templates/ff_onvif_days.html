@@ -1,0 +1,26 @@
+{# 캡처/녹화 설정 탭이 같이 쓰는 요일 선택. 요일 값은 '0'(월) ~ '6'(일)을 이어 쓴 문자열 #}
+<style>
+  .day-pick { display: inline-flex; flex-wrap: wrap; gap: 2px; }
+  .day-pick .btn { min-width: 32px; padding-left: 6px; padding-right: 6px; }
+</style>
+<script type="text/javascript">
+var DAY_NAMES = ['월', '화', '수', '목', '금', '토', '일'];
+var ALL_DAYS = '0123456';
+var DAY_SETS = [['매일', ALL_DAYS], ['평일', '01234'], ['주말', '56']];
+
+function dayPicker(days) {
+  return '<span class="day-pick">' + DAY_NAMES.map(function(n, d) {
+    var on = days.indexOf(String(d)) >= 0;
+    return '<button type="button" class="btn btn-sm btn-day ' + (on ? 'btn-primary' : 'btn-outline-secondary') + '" data-d="' + d + '" aria-pressed="' + on + '">' + n + '</button>';
+  }).join('') + '</span> <span class="day-pick">' + DAY_SETS.map(function(s) {
+    return '<button type="button" class="btn btn-sm btn-link btn-day-set" data-days="' + s[1] + '">' + s[0] + '</button>';
+  }).join('') + '</span>';
+}
+// 누른 버튼을 반영한 새 요일 문자열
+function pickDays(days, el) {
+  var set = $(el).attr('data-days');
+  if (set !== undefined) return set;
+  var d = $(el).attr('data-d');
+  return days.indexOf(d) >= 0 ? days.replace(d, '') : (days + d).split('').sort().join('');
+}
+</script>

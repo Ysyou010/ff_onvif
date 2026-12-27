@@ -72,20 +72,32 @@ def record_root():
 
 
 def parse_ranges(text):
-    """'09:00-18:00, 22:00-07:00' → [(540, 1080), (1320, 420)]"""
+    """'09:00-18:00, 56@22:00-07:00' → [(매일, 540, 1080), ({5, 6}, 1320, 420)]
+    '@' 앞은 요일(0=월 … 6=일). 없으면 매일, 비어 있으면 어느 요일도 아님"""
     out = []
     for part in re.split(r'[,\n]+', text or ''):
-        m = RANGE_RE.match(re.sub(r'\s+', '', part))
-        if m:
-            start = int(m.group(1)) * 60 + int(m.group(2))
-            end = int(m.group(3)) * 60 + int(m.group(4)) if m.group(3) else 1440
-            out.append((start, end))
+        days, at, times = re.sub(r'\s+', '', part).rpartition('@')
+        m = RANGE_RE.match(times)
+        if not m or (days and not re.match(r'^[0-6]+$', days)):
+            continue
+        start = int(m.group(1)) * 60 + int(m.group(2))
+        end = int(m.group(3)) * 60 + int(m.group(4)) if m.group(3) else 1440
+        out.append((frozenset(map(int, days)) if at else capture.ALL_DAYS, start, end))
     return out
 
 
-def in_ranges(ranges, minute):
-    # 끝이 시작보다 이르면 자정을 넘기는 시간대, 같으면 하루 종일
-    return any(s <= minute < e if s < e else (minute >= s or minute < e) for s, e in ranges)
+def in_ranges(ranges, weekday, minute):
+    # 끝이 시작보다 이르면 자정을 넘기는 시간대(요일은 시작하는 날 기준), 같으면 그 요일 하루 종일
+    for days, s, e in ranges:
+        if s < e:
+            if weekday in days and s <= minute < e:
+                return True
+        elif s == e:
+            if weekday in days:
+                return True
+        elif (weekday in days and minute >= s) or ((weekday - 1) % 7 in days and minute < e):
+            return True
+    return False
 
 
 def cam_settings(cam_ids):
@@ -117,7 +129,7 @@ def _reason(cam_id, conf, now):
     mode, schedule = conf['mode'], conf['schedule']
     if mode == 'always':
         return 'always'
-    inside = in_ranges(parse_ranges(schedule), now.hour * 60 + now.minute)
+    inside = in_ranges(parse_ranges(schedule), now.weekday(), now.hour * 60 + now.minute)
     if mode == 'schedule' and inside:
         return 'schedule'
     # 시간대를 비워두면 하루 종일 (잘못 적은 경우는 제외)

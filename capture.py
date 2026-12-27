@@ -1,5 +1,6 @@
 """설정된 시각/간격마다 카메라 화면을 JPG로 저장"""
 import datetime
+import json
 import os
 import re
 import shutil
@@ -25,6 +26,9 @@ DEFAULT_PATH = os.path.join(_PATH_DATA, 'ff_onvif_capture')
 TIME_RE = re.compile(r'^([01]?\d|2[0-3]):([0-5]\d)$')
 DATE_RE = re.compile(r'^\d{4}-\d{2}-\d{2}$')
 FILE_RE = re.compile(r'^\d{6}(_\d+)?\.jpg$')
+
+ALL_DAYS = frozenset(range(7))        # 0=월 … 6=일
+DAY_NAMES = '월화수목금토일'
 
 _thread_started = False
 _run_lock = threading.Lock()
@@ -53,11 +57,59 @@ def parse_times(text):
     return sorted(times)
 
 
-def _interval_min():
+def schedule_rules():
+    """예약 캡처 일정 [{'days': '01234', 'type': 'every'|'at', 'start': 'HH:MM', 'end': 'HH:MM', 'interval': 분}]
+    요일·시간대 일정을 저장하기 전에는 예전 설정(매일 지정 시각 + 반복 간격)을 이어받음"""
+    text = (_get('capture_schedule') or '').strip()
+    if text:
+        try:
+            rules = json.loads(text)
+            return [r for r in rules if isinstance(r, dict)] if isinstance(rules, list) else []
+        except ValueError:
+            P.logger.error('[캡처] 예약 일정을 읽을 수 없습니다. 캡처 탭에서 다시 저장하세요.')
+            return []
+    every = '0123456'
+    rules = [{'days': every, 'type': 'at', 'start': t} for t in parse_times(_get('capture_times'))]
     try:
-        return max(0, int(_get('capture_interval', '0') or 0))
+        interval = int(_get('capture_interval', '0') or 0)
     except ValueError:
-        return 0
+        interval = 0
+    if interval > 0:
+        rules.append({'days': every, 'type': 'every', 'start': '00:00', 'end': '00:00', 'interval': interval})
+    return rules
+
+
+def _minute(text):
+    m = TIME_RE.match(str(text or ''))
+    return int(m.group(1)) * 60 + int(m.group(2)) if m else None
+
+
+def match_rule(rules, when):
+    """when(분 단위)에 캡처해야 하면 이유, 아니면 ''"""
+    weekday, minute = when.weekday(), when.hour * 60 + when.minute
+    for r in rules:
+        days = {int(d) for d in str(r.get('days') or '') if d in '0123456'}
+        start = _minute(r.get('start'))
+        if start is None:
+            continue
+        if r.get('type') == 'at':
+            if weekday in days and minute == start:
+                return f"지정 시각 {r['start']}"
+            continue
+        end = _minute(r.get('end'))
+        try:
+            interval = int(r.get('interval') or 0)
+        except (TypeError, ValueError):
+            continue
+        if end is None or interval <= 0:
+            continue
+        # 시작 시각부터 간격마다, 끝 시각 포함. 끝이 시작보다 이르면 자정을 넘기고(요일은 시작하는 날),
+        # 같으면 그 요일 하루 종일
+        length = (end - start) % 1440 or 1439
+        for day, offset in ((weekday, minute - start), ((weekday - 1) % 7, minute + 1440 - start)):
+            if day in days and 0 <= offset <= length and offset % interval == 0:
+                return f"{r['start']}~{r['end']} {interval}분 간격"
+    return ''
 
 
 def _target_cameras(all_cams):
@@ -191,14 +243,7 @@ def _scheduler(get_cameras):
             minute_key = now.strftime('%Y%m%d%H%M')
             if minute_key in done:
                 continue
-            hhmm = now.strftime('%H:%M')
-            interval = _interval_min()
-            minute_of_day = now.hour * 60 + now.minute
-            reason = ''
-            if hhmm in parse_times(_get('capture_times')):
-                reason = f'지정 시각 {hhmm}'
-            elif interval > 0 and minute_of_day % interval == 0:
-                reason = f'{interval}분 간격'
+            reason = match_rule(schedule_rules(), now)
             if not reason:
                 continue
             done.add(minute_key)
@@ -226,16 +271,14 @@ def next_runs(count=5):
     """다음 예약 시각 미리보기"""
     if not P.ModelSetting.get_bool('capture_enabled'):
         return []
-    times = parse_times(_get('capture_times'))
-    interval = _interval_min()
-    if not times and not interval:
+    rules = schedule_rules()
+    if not rules:
         return []
     now = datetime.datetime.now().replace(second=0, microsecond=0)
     out, t = [], now + datetime.timedelta(minutes=1)
-    for _ in range(60 * 48):
-        m = t.hour * 60 + t.minute
-        if t.strftime('%H:%M') in times or (interval and m % interval == 0):
-            out.append(t.strftime('%m-%d %H:%M'))
+    for _ in range(60 * 24 * 8):     # 주 1회 일정도 보이도록 8일 앞까지
+        if match_rule(rules, t):
+            out.append(f"{t.strftime('%m-%d')}({DAY_NAMES[t.weekday()]}) {t.strftime('%H:%M')}")
             if len(out) >= count:
                 break
         t += datetime.timedelta(minutes=1)
